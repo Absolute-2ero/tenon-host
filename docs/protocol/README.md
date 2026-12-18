@@ -1,0 +1,99 @@
+# 10 · Tenon Protocol 1.0 草案
+
+**状态：设计基线，尚无可用运行时。** 本文确定职责与交互语义；示例字段、错误编号与默认上限尚待互操作测试固定。不是已经发布的 SDK。以下示例沿用[计算器模块](../architecture/model.md)。
+
+## 10.1–10.3 管道、分帧与消息
+
+宿主创建两个单向管道。模块从 stdin 接收，向 stdout 发送，stderr 只写已脱敏的诊断；不得将日志写到协议流。按 [JSON-RPC 2.0](https://www.jsonrpc.org/specification) 的受限子集交换消息。每帧一个 UTF-8 JSON 对象，末尾一个 LF，无 BOM，无未转义物理换行。发送者串行写完整帧并及时刷新。读取者处理拆帧和粘帧，读取时就限制累计字节数，不能等到收齐整行才检查；EOF 和截断不能当作正常回复。
+
+- 每条消息都有 `jsonrpc: "2.0"`。请求含 `id`、`method` 和对象 `params`；不接受批量或位置参数数组。这里只限制协议层，业务参数的对象内部可以有数组。
+- 响应引用同一 `id`，且 `result` 与 `error` 恰好二选一。通知没有 `id`，接收方不得答复；不能将通知当作持久化或操作成功的回执。
+- 请求编号为 `1..=9007199254740991`，在同一连接的同一发送方向不复用。编号耗尽时重新建立实例，不回绕。RPC 编号不是跨重试的业务幂等键。业务大整数的无损编码由业务契约规定。
+
+## 10.4–10.5 并发与方法表
+
+读写独立，等待一条响应不能阻碍读取反向请求。允许多个在途请求和乱序响应，按连接、方向与编号关联；请求与响应由消息形状区分。转发器分配下游编号，维护上下游映射。每次请求对本地调用方至多有一个终态，超时或取消后清理等待项，迟到响应不能匹配到新请求。
+
+| 方法 | 方向 | 形式 | 前提和效果 |
+|---|---|---|---|
+| `tenon.initialize` | 宿主 → 模块 | 请求 | 新连接第一步，交付上下文；成功仅表示接受，不能据此发布服务 |
+| `tenon.ready` | 模块 → 宿主 | 请求 | 初始化完成，宿主复核状态、权限和必要依赖，通过后整体激活服务 |
+| `tenon.services` | 模块 → 宿主 | 请求 | 查询已声明、获准依赖的完整快照；可选空集合法 |
+| `tenon.services_changed` | 宿主 → 模块 | 通知 | 交付替代旧集合的完整新快照，不是增量 |
+| `tenon.call` | 模块 → 宿主 | 请求 | 消费者指定绑定和业务方法，宿主执行准入检查 |
+| `tenon.invoke` | 宿主 → 模块 | 请求 | 对就绪提供者调用具体方法；身份和目标版本由宿主填入 |
+| `tenon.cancel` | 双向 | 通知 | 仅请求取消本端此前在本连接发出的一个请求，尽力而为 |
+| `tenon.shutdown` | 宿主 → 模块 | 请求 | 要求停止业务、清理并退出，仍须等待实际进程终止 |
+
+初始化时允许使用已交付的有效下游依赖，尚未就绪的提供者不得接受正常业务调用。停止期间只允许必要清理工作，不得绕过授权。模块管理、安装、部署配置修改、用户认证不是这八种方法的特例。
+
+## 10.6–10.7 初始化和发现
+
+下列 JSON 代码块每行是一条独立消息，行尾 LF；方向由上下文标注，不在线上加入额外前缀。路径只表示合成部署示例。消费者声明 `demo.arithmetic` 最低 `1.1`，提供者支持 `1.2` 和 `2.0`，故本次绑定的契约为 `1.2`。
+
+宿主 → 消费者 `initialize`，消费者 → 宿主接受响应，然后消费者发起 `ready`，宿主确认。两个方向可分别使用编号 1。
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"tenon.initialize","params":{"protocol":"1.0","module":{"id":"demo.calculator.consumer","version":"1.0.0"},"instance":"r8","config":{},"resources":{"package":"/opt/demo/calculator","data":"/var/lib/demo/consumer","cache":"/var/cache/demo/consumer","runtime":"/run/demo/r8"},"dependencies":[{"service":"demo.arithmetic","version":"1.1","revision":1,"bindings":[{"id":"b17","provider":"demo.calculator.main","version":"1.2"}]}]}}
+{"jsonrpc":"2.0","id":1,"result":{}}
+{"jsonrpc":"2.0","id":1,"method":"tenon.ready","params":{}}
+{"jsonrpc":"2.0","id":1,"result":{}}
+```
+
+消费者 → 宿主查询，宿主 → 消费者返回快照。修订号在本运行实例的同一依赖内单调增加，旧查询响应不得覆盖较新通知。初始快照与订阅之间不得漏变更。
+
+```jsonl
+{"jsonrpc":"2.0","id":2,"method":"tenon.services","params":{"service":"demo.arithmetic"}}
+{"jsonrpc":"2.0","id":2,"result":{"revision":1,"bindings":[{"id":"b17","provider":"demo.calculator.main","version":"1.2"}]}}
+```
+
+## 10.8 一次完整调用
+
+消费者 → 宿主 → 提供者 → 宿主 → 消费者。宿主核对连接、绑定、生命周期、授权、预算和资源限制；将授权检查与准入登记作为同一状态转换。`caller` 依据真实连接构造，不接受消费者代填；它不是业务用户凭据。提供者根据契约验证参数与业务权限。
+
+```jsonl
+{"jsonrpc":"2.0","id":3,"method":"tenon.call","params":{"binding":"b17","method":"add","arguments":{"a":3,"b":5},"timeout_ms":30000}}
+{"jsonrpc":"2.0","id":103,"method":"tenon.invoke","params":{"service":"demo.arithmetic","version":"1.2","method":"add","caller":{"module":"demo.calculator.consumer","instance":"r8"},"arguments":{"a":3,"b":5},"timeout_ms":29998}}
+{"jsonrpc":"2.0","id":103,"result":8}
+{"jsonrpc":"2.0","id":3,"result":8}
+```
+
+另一提供者在本地获准并就绪后，宿主 → 消费者。新增候选不改变旧绑定。
+
+```jsonl
+{"jsonrpc":"2.0","method":"tenon.services_changed","params":{"service":"demo.arithmetic","revision":2,"bindings":[{"id":"b17","provider":"demo.calculator.main","version":"1.2"},{"id":"b25","provider":"other.math.main","version":"1.1"}]}}
+```
+
+## 10.9 错误与执行状态
+
+| 层次 | 建议编号 | 说明 |
+|---|---|---|
+| JSON-RPC | `-32700`, `-32600` 至 `-32603` | 解析失败、非法请求、控制方法不存在、参数无效、内部错误 |
+| Tenon | `-32001` 至 `-32005` | 依次为 `service_unavailable`、`invalid_binding`、`permission_denied`、`deadline_exceeded`、`cancelled` |
+| Tenon | `-32006` 至 `-32010` | 依次为 `overloaded`、`module_exited`、`invalid_state`、`protocol_incompatible`、`call_depth_exceeded` |
+| 业务契约 | `-32020` | `error.data.type` 携带服务定义的稳定错误标识，不在内核枚举业务错误 |
+
+在能证明未交付时才可声明 `not_started`；已转发但无法确认结果时为 `unknown`，不可推断失败或回滚。框架不自动重试业务 RPC。正常业务拒绝和无法确认执行结果的通信故障应明确区分。示例为独立的错误响应：
+
+```jsonl
+{"jsonrpc":"2.0","id":4,"error":{"code":-32006,"message":"Provider overloaded","data":{"execution":"not_started"}}}
+{"jsonrpc":"2.0","id":5,"error":{"code":-32004,"message":"Deadline exceeded","data":{"execution":"unknown"}}}
+{"jsonrpc":"2.0","id":6,"error":{"code":-32020,"message":"Service error","data":{"type":"demo.arithmetic.out_of_range"}}}
+```
+
+## 10.10–10.13 取消、背压、退出和大数据
+
+- 使用单调时钟和有限截止时间，覆盖排队、写入、读取和嵌套请求，转发只给剩余预算。取消应按本连接请求映射传播，不保证撤销已执行操作。权限撤销不等于主动取消在途 RPC。
+- 每个模块限制队列、累计字节、在途和派生任务；另设宿主总预算。过载时明确拒绝，不能阻塞其他健康模块。为响应、取消与停止保留发送能力。初始建议：每帧 1 MiB、每模块 128 在途、64 项待发送、嵌套深度 8、普通调用和启动各 30 s、退出宽限 10 s。它们是待压测的默认值，不是不可调的线格式常量。
+- 停止时先摘除服务并有限排空，模块收到 `shutdown` 后停止自主工作、保存必要状态、清理派生进程、答复并退出。宿主仍须回收进程。模块收到 stdin EOF 时应自行有界退出。
+- 只传控制信息和小型结构化参数结果。不传大型 Base64 原件，不支持无限流及通用远程对象。业务可用受控的独立数据通道，单独验证读写权限、身份和完整性。
+
+下行示例分别表示宿主尝试取消另一个尚未结束的请求 104，及随后要求退出；取消通知没有独立响应，不能用它替代原请求的终态。
+
+```jsonl
+{"jsonrpc":"2.0","method":"tenon.cancel","params":{"id":104}}
+{"jsonrpc":"2.0","id":105,"method":"tenon.shutdown","params":{"reason":"disabled","timeout_ms":10000}}
+{"jsonrpc":"2.0","id":105,"result":{}}
+```
+
+落地前还需固定 TOML 到 JSON 的无损值域、嵌套调用上下文如何关联、错误数据校验、失步恢复和各状态允许的精确消息集合。参见[验收路线](../roadmap.md)。

@@ -75,4 +75,4 @@ optional = false
 label = "计算器"
 ```
 
-同包关系没有赋予调用权。还需部署明确批准提供和使用 `demo.arithmetic`。本例用于后续[运行机制](runtime.md)。
+同包关系没有赋予调用权。还需部署明确批准提供和使用 `demo.arithmetic`。本例用于后续[运行机制](runtime.md)和[消息示例](../protocol/README.md)。
