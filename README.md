@@ -22,9 +22,12 @@ Tenon 不定义业务账户、数据模型或者用户权限。第一版只承�
 
 ## 设计与进度
 
-- [里程碑与验收边界](docs/roadmap.md)：先验证两种语言的互操作，再接入具体应用。
-- [基础模型（1–3）](docs/architecture/model.md)：包、模块、身份和版本。
-- [运行机制（4–6）](docs/architecture/runtime.md)：服务集合、绑定和模块状态机。
-- [管理机制（7–9、11–12）](docs/architecture/management.md)：配置、资源、授权、交付与部署。
-- [Tenon Protocol 1.0 草案（10）](docs/protocol/README.md)：八种方法与一条完整的调用链。
-- [设计决策索引](docs/decisions/README.md)：D01–D39 的取舍和适用范围。
+| 文档 | 内容 |
+|---|---|
+| [基础模型](docs/architecture/model.md) | 软件包、模块、服务、身份与版本 |
+| [服务与生命周期](docs/architecture/runtime.md) | 服务发现、依赖解析、绑定、进程状态与故障恢复 |
+| [配置、资源与部署管理](docs/architecture/management.md) | 配置、数据归属、权限、安装与升级 |
+| [Tenon Protocol 1.0 草案](docs/protocol/README.md) | 宿主与模块之间的八种协议方法及完整调用示例 |
+| [设计决策索引](docs/decisions/README.md) | D01–D39 的取舍和适用范围 |
+| [开发路线](docs/roadmap.md) | 实现范围、里程碑与验收条件 |
+| [开发指南](CONTRIBUTING.md) | 构建、测试、贡献与评审流程 |
