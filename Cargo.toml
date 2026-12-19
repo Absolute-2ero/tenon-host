@@ -1,0 +1,13 @@
+[package]
+name = "tenon-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91.1"
+license = "Apache-2.0"
+description = "Local runtime for modular applications built from independent processes"
+repository = "https://github.com/Echo-As-Record/tenon-host"
+publish = false
+
+[[bin]]
+name = "tenon"
+path = "src/main.rs"

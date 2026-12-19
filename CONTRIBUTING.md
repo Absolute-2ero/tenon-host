@@ -1,0 +1,37 @@
+# 开发与评审
+
+## 本地构建
+
+使用 Linux、Git、rustup 和可用的 C 链接器。进入项目根目录后，rustup 将按 [rust-toolchain.toml](rust-toolchain.toml) 选择已验证的稳定工具链。初始最低支持版本和固定验证版本相同，均为 Rust 1.91.1。无需改变用户的默认版本。M0 无第三方 Rust 依赖。
+
+```bash
+rustup show active-toolchain
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+./target/release/tenon --version
+```
+
+首次运行可能需要下载工具链。若将 rustup 和 Cargo 放在专用目录，先为当前 shell 设置 `RUSTUP_HOME`、`CARGO_HOME`，并确保 rustup 代理在 PATH 中。使用 `--locked` 保证提交的锁文件与清单一致。
+
+## 变更流程
+
+1. `main` 为默认分支；从最新 `dev` 创建阶段分支，向 `dev` 提交 Draft PR。仅经过人工评审再合并。初始化分支不等于产品发布。
+2. 让一个提交解决一个可解释的问题。新增依赖时说明用途、标准库方案的不足及维护成本。不要为了目录完整性预建空模块。
+3. 库提供可复用机制，二进制负责进程入口与 CLI。测试优先观察公开行为；接口变更应覆盖失败和恢复路径。示例和日志只能使用合成资料，不提交令牌、配置秘密、真实原件或本地运行目录。
+4. 运行上述命令与 `git diff --check`，复核暂存内容并做密钥扫描。CI 见 [ci.yml](.github/workflows/ci.yml)。只读验证不负责打包发布，不能替代人工评审。
+5. 设计和说明以中文为主，代码标识符使用英文。修改契约时同步检查版本兼容性、示例和决策索引；逐一验证相对链接，解析 JSON/TOML 示例。将设计目标、实际实现和验收证据分开陈述。
+
+## 文档组织
+
+- 每份文档默认是相对独立的说明单元，明确其主题和适用范围。
+- 使用标题层级表达结构，普通文档不手动编号，不跨文件延续章节编号。
+- 连续教程或需要稳定条款引用的正式规范可明确采用独立编号体系。
+- 文档间通过语义明确的相对链接引用，避免依赖章节位置。
+- 同一项规则保留一个主要维护位置，不在多份文档中重复定义。
+- 设计决策、里程碑和协议版本等具有引用意义的标识应予保留。
+
+## M0 评审入口
+
+先看 [Cargo 清单](Cargo.toml)、[库入口](src/lib.rs)、[命令入口](src/main.rs) 和 [CLI 冒烟测试](tests/cli.rs)，再从[决策索引](docs/decisions/README.md)按主题核对设计。版本查询仅验证打包与执行链路；不要把它当作进程管理或 RPC 已可用的证据。
