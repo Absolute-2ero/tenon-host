@@ -1,5 +1,7 @@
 use std::{cmp::Ordering, error::Error};
-use tenon_host::version::{ParsePairError, ProtocolVersion, ServiceVersion, SoftwareVersion};
+use tenon_host::version::{
+    OfferError, OfferedVersions, ParsePairError, ProtocolVersion, ServiceVersion, SoftwareVersion,
+};
 
 #[test]
 fn software_version_requires_a_complete_identifier_not_a_range() {
@@ -142,6 +144,64 @@ fn provider_must_match_the_major_and_meet_the_minimum_minor() {
             "{provided} vs {required}"
         );
     }
+}
+
+#[test]
+fn offer_requires_at_least_one_version() {
+    assert_eq!(OfferedVersions::new([]), Err(OfferError::Empty));
+}
+
+#[test]
+fn offer_rejects_repeated_majors_instead_of_merging_them() {
+    for versions in [
+        ["1.2", "2.0", "1.2"],
+        ["1.2", "2.0", "1.3"],
+        ["1.3", "2.0", "1.2"],
+    ] {
+        let parsed = versions.map(|s| s.parse().unwrap());
+        assert_eq!(
+            OfferedVersions::new(parsed),
+            Err(OfferError::DuplicateMajor(1)),
+            "{versions:?}"
+        );
+    }
+}
+
+#[test]
+fn offer_returns_the_declared_version_only_within_the_requested_major() {
+    let v1 = "1.2".parse().unwrap();
+    let v2 = "2.0".parse().unwrap();
+    let offered = OfferedVersions::new([v2, v1]).unwrap();
+    assert_eq!(offered, OfferedVersions::new([v1, v2]).unwrap());
+    for (required, expected) in [
+        ("1.1", Some(v1)),
+        ("1.2", Some(v1)),
+        ("1.3", None),
+        ("2.0", Some(v2)),
+        ("2.1", None),
+        ("3.0", None),
+    ] {
+        assert_eq!(
+            offered.matching(&required.parse().unwrap()),
+            expected,
+            "{required}"
+        );
+    }
+}
+
+#[test]
+fn offers_are_independent_even_at_the_major_boundaries() {
+    let zero = ServiceVersion { major: 0, minor: 0 };
+    let max = ServiceVersion {
+        major: u32::MAX,
+        minor: u32::MAX,
+    };
+    let first = OfferedVersions::new([zero, max]).unwrap();
+    let second = OfferedVersions::new([zero]).unwrap();
+    assert_eq!(first.matching(&zero), Some(zero));
+    assert_eq!(second.matching(&zero), Some(zero));
+    assert_eq!(first.matching(&max), Some(max));
+    assert_eq!(second.matching(&max), None);
 }
 
 #[test]

@@ -20,7 +20,7 @@
 //! let service: ServiceVersion = protocol;
 //! ```
 
-use std::{cmp::Ordering, fmt, str::FromStr};
+use std::{cmp::Ordering, collections::BTreeMap, fmt, str::FromStr};
 
 /// Tenon、软件包和模块分别声明的软件版本。三个核心数字均以 `u64` 表示。
 ///
@@ -90,6 +90,64 @@ impl ServiceVersion {
         self.major == required.major && self.minor >= required.minor
     }
 }
+
+/// 一个提供者对一项服务声明的版本，每个主版本只列出最高支持次版本。
+///
+/// ```
+/// use tenon_host::version::{OfferedVersions, ServiceVersion};
+///
+/// let v1: ServiceVersion = "1.2".parse()?;
+/// let offered = OfferedVersions::new([v1, "2.0".parse()?])?;
+/// assert_eq!(offered.matching(&"1.1".parse()?), Some(v1));
+/// assert_eq!(offered.matching(&"1.3".parse()?), None);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferedVersions {
+    by_major: BTreeMap<u32, ServiceVersion>,
+}
+
+impl OfferedVersions {
+    /// 拒绝空声明或重复主版本，即使重复项的次版本相同。
+    pub fn new(versions: impl IntoIterator<Item = ServiceVersion>) -> Result<Self, OfferError> {
+        let mut by_major = BTreeMap::new();
+        for version in versions {
+            if by_major.insert(version.major, version).is_some() {
+                return Err(OfferError::DuplicateMajor(version.major));
+            }
+        }
+        if by_major.is_empty() {
+            return Err(OfferError::Empty);
+        }
+        Ok(Self { by_major })
+    }
+
+    /// 返回满足要求的实际声明版本；不跨主版本查找。
+    pub fn matching(&self, required: &ServiceVersion) -> Option<ServiceVersion> {
+        self.by_major
+            .get(&required.major)
+            .copied()
+            .filter(|version| version.satisfies(required))
+    }
+}
+
+/// 单项服务的版本声明无效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfferError {
+    Empty,
+    DuplicateMajor(u32),
+}
+
+impl fmt::Display for OfferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("提供服务时须声明至少一个版本"),
+            Self::DuplicateMajor(major) => write!(f, "服务主版本 {major} 重复声明"),
+        }
+    }
+}
+
+impl std::error::Error for OfferError {}
 
 /// 模块实际使用的通信协议版本。宿主必须明确支持该版本，不能按大小推断。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
