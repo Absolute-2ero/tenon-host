@@ -4,9 +4,11 @@
 mod error;
 mod model;
 mod parse;
+mod validate;
 
 pub use error::{LoadError, ManifestError};
 pub use model::{
     CommandSpec, MANIFEST_VERSION, ModuleManifest, PackageManifest, ServiceRequirement,
 };
 pub use parse::MAX_MANIFEST_BYTES;
+pub use validate::UnsupportedProtocol;
