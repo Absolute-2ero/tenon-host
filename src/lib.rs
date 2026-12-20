@@ -1,3 +1,4 @@
 //! Tenon Host 的基础类型与校验规则。
 
 pub mod identity;
+pub mod version;

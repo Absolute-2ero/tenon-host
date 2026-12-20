@@ -2,7 +2,7 @@
 
 ## 本地构建
 
-使用 Linux、Git、rustup 和可用的 C 链接器。进入项目根目录后，rustup 将按 [rust-toolchain.toml](rust-toolchain.toml) 选择已验证的稳定工具链。初始最低支持版本和固定验证版本相同，均为 Rust 1.91.1。无需改变用户的默认版本。M0 无第三方 Rust 依赖。
+使用 Linux、Git、rustup 和可用的 C 链接器。进入项目根目录后，rustup 将按 [rust-toolchain.toml](rust-toolchain.toml) 选择已验证的稳定工具链。初始最低支持版本和固定验证版本相同，均为 Rust 1.91.1。无需改变用户的默认版本。软件版本使用 [semver](https://crates.io/crates/semver) 解析并比较优先级，避免自行维护预发布标识和构建元数据规则；标准库没有 SemVer 实现。仅启用默认特性，升级时复核最低 Rust 版本、依赖树和版本测试。
 
 ```bash
 rustup show active-toolchain
