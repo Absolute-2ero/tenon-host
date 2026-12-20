@@ -30,8 +30,8 @@ impl PackageManifest {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(LoadError::TooLarge);
         }
-        let text = std::str::from_utf8(&bytes).map_err(|e| LoadError::Syntax {
-            offset: Some(e.valid_up_to()),
+        let text = std::str::from_utf8(&bytes).map_err(|e| LoadError::InvalidUtf8 {
+            offset: e.valid_up_to(),
         })?;
         text.parse()
     }
@@ -45,7 +45,21 @@ impl FromStr for PackageManifest {
             return Err(LoadError::TooLarge);
         }
         let mut root = text.parse::<Table>().map_err(|e| LoadError::Syntax {
-            offset: e.span().map(|s| s.start),
+            // 解析器的偏移按字节计，面向读者的列号按字符计。
+            location: e
+                .span()
+                .and_then(|span| text.get(..span.start))
+                .map(|before| {
+                    let line = before.bytes().filter(|b| *b == b'\n').count() + 1;
+                    let column = before
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .count()
+                        + 1;
+                    (line, column)
+                }),
         })?;
         // 先选择格式代际，不能用第一版字段规则解释未来的格式。
         let Some(Value::Integer(format)) = root.remove("manifest_version") else {
@@ -98,8 +112,14 @@ fn module(package: &PackageId, value: Value, path: &str) -> Result<ModuleManifes
     let command = data
         .remove("command")
         .ok_or_else(|| field(&command_path, "缺少启动命令"))?;
-    let command =
-        CommandSpec::new(strings(command, &command_path)?).map_err(|e| invalid(path, e))?;
+    let command = CommandSpec::new(strings(command, &command_path)?).map_err(|source| {
+        let path = match source {
+            ManifestError::InvalidProgram => format!("{command_path}[0]"),
+            ManifestError::NulInCommand { index } => format!("{command_path}[{index}]"),
+            _ => command_path,
+        };
+        LoadError::Invalid { path, source }
+    })?;
     let name = display_text(&mut data, path, "name")?;
     let description = display_text(&mut data, path, "description")?;
 
@@ -112,8 +132,7 @@ fn module(package: &PackageId, value: Value, path: &str) -> Result<ModuleManifes
             .enumerate()
             .map(|(i, s)| parse(&s, &format!("{at}[{i}]")))
             .collect::<Result<Vec<_>, _>>()?;
-        let offered = OfferedVersions::new(versions)
-            .map_err(|_| field(&at, "版本数组须非空且主版本不能重复"))?;
+        let offered = OfferedVersions::new(versions).map_err(|e| field(&at, e.to_string()))?;
         provides.insert(service, offered);
     }
     let mut requires = Vec::new();
@@ -166,11 +185,18 @@ fn requirement(value: Value, path: &str) -> Result<ServiceRequirement, LoadError
     })
 }
 
-fn parse<T: FromStr>(text: &str, path: &str) -> Result<T, LoadError> {
-    text.parse().map_err(|_| field(path, "身份或版本格式无效"))
+fn parse<T: FromStr>(text: &str, path: &str) -> Result<T, LoadError>
+where
+    T::Err: std::fmt::Display,
+{
+    text.parse::<T>()
+        .map_err(|error| field(path, error.to_string()))
 }
 
-fn required<T: FromStr>(data: &mut Table, path: &str, key: &str) -> Result<T, LoadError> {
+fn required<T: FromStr>(data: &mut Table, path: &str, key: &str) -> Result<T, LoadError>
+where
+    T::Err: std::fmt::Display,
+{
     let at = format!("{path}.{key}");
     match data.remove(key) {
         Some(Value::String(text)) => parse(&text, &at),
@@ -220,10 +246,10 @@ fn finish(data: Table, prefix: &str) -> Result<(), LoadError> {
     Ok(())
 }
 
-fn field(path: &str, reason: &'static str) -> LoadError {
+fn field(path: &str, reason: impl Into<String>) -> LoadError {
     LoadError::Field {
         path: path.to_owned(),
-        reason,
+        reason: reason.into(),
     }
 }
 

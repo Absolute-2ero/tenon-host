@@ -41,15 +41,28 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-/// 读取失败、文件格式错误和包内声明冲突分别处理。位置按 UTF-8 字节计，从 0 开始。
+/// 读取、解码、TOML 语法、字段和声明一致性错误。错误不留存整份文档。
 #[derive(Debug)]
 pub enum LoadError {
     Io(std::io::Error),
     NotRegularFile,
     TooLarge,
-    Syntax { offset: Option<usize> },
-    Field { path: String, reason: &'static str },
-    Invalid { path: String, source: ManifestError },
+    /// 首个无效 UTF-8 序列的字节偏移，从 0 开始。
+    InvalidUtf8 {
+        offset: usize,
+    },
+    /// TOML 解析器能定位时，给出从 1 开始的行号和字符列号。
+    Syntax {
+        location: Option<(usize, usize)>,
+    },
+    Field {
+        path: String,
+        reason: String,
+    },
+    Invalid {
+        path: String,
+        source: ManifestError,
+    },
 }
 
 impl fmt::Display for LoadError {
@@ -58,8 +71,13 @@ impl fmt::Display for LoadError {
             Self::Io(err) => write!(f, "读取 package.toml 失败：{err}"),
             Self::NotRegularFile => f.write_str("package.toml 必须是普通文件"),
             Self::TooLarge => write!(f, "软件包描述超过 {} 字节", super::MAX_MANIFEST_BYTES),
-            Self::Syntax { offset: Some(n) } => write!(f, "TOML 语法错误，字节偏移 {n}"),
-            Self::Syntax { offset: None } => f.write_str("TOML 语法错误"),
+            Self::InvalidUtf8 { offset } => write!(f, "无效的 UTF-8，字节偏移 {offset}"),
+            Self::Syntax {
+                location: Some((line, column)),
+            } => {
+                write!(f, "TOML 语法错误，第 {line} 行第 {column} 列")
+            }
+            Self::Syntax { location: None } => f.write_str("TOML 语法错误"),
             Self::Field { path, reason } => write!(f, "{path}：{reason}"),
             Self::Invalid { path, source } => write!(f, "{path}：{source}"),
         }
