@@ -1,6 +1,6 @@
 use super::ManifestError;
 use crate::{
-    identity::{ModuleId, PackageId, ServiceId},
+    identity::{ModuleId, Namespace, PackageId, ServiceId},
     version::{OfferedVersions, ProtocolVersion, ServiceVersion, SoftwareVersion},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +49,7 @@ pub struct ServiceRequirement {
 }
 
 /// 单个模块的核心声明。组装软件包时检查归属和依赖唯一性。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModuleManifest {
     pub id: ModuleId,
     pub version: SoftwareVersion,
@@ -59,10 +59,12 @@ pub struct ModuleManifest {
     pub command: CommandSpec,
     pub provides: BTreeMap<ServiceId, OfferedVersions>,
     pub requires: Vec<ServiceRequirement>,
+    /// 宿主只检查命名空间和表结构，不解释或执行其中的业务字段。
+    pub extensions: BTreeMap<Namespace, toml::Table>,
 }
 
 /// 已检查包内一致性的核心描述。包身份和模块列表仅允许只读访问。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PackageManifest {
     id: PackageId,
     pub version: SoftwareVersion,

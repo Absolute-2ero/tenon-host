@@ -40,3 +40,38 @@ impl fmt::Display for ManifestError {
 }
 
 impl std::error::Error for ManifestError {}
+
+/// 读取失败、文件格式错误和包内声明冲突分别处理。位置按 UTF-8 字节计，从 0 开始。
+#[derive(Debug)]
+pub enum LoadError {
+    Io(std::io::Error),
+    NotRegularFile,
+    TooLarge,
+    Syntax { offset: Option<usize> },
+    Field { path: String, reason: &'static str },
+    Invalid { path: String, source: ManifestError },
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "读取 package.toml 失败：{err}"),
+            Self::NotRegularFile => f.write_str("package.toml 必须是普通文件"),
+            Self::TooLarge => write!(f, "软件包描述超过 {} 字节", super::MAX_MANIFEST_BYTES),
+            Self::Syntax { offset: Some(n) } => write!(f, "TOML 语法错误，字节偏移 {n}"),
+            Self::Syntax { offset: None } => f.write_str("TOML 语法错误"),
+            Self::Field { path, reason } => write!(f, "{path}：{reason}"),
+            Self::Invalid { path, source } => write!(f, "{path}：{source}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Invalid { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}

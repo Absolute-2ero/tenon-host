@@ -14,3 +14,4 @@ path = "src/main.rs"
 
 [dependencies]
 semver = "1"
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
