@@ -47,11 +47,30 @@ Service 与 Tenon Protocol 的 `MAJOR.MINOR` 共用语法，不共用兼容规�
 
 宿主分别按两端协议解释消息。协议版本不同不必然禁止协作；仅在整条路径能无损表达该服务所需能力时允许，否则明确拒绝。新协议能力不得发送给旧连接。版本匹配不等于实现已通过业务一致性验收。
 
+## 软件包描述格式
+
+软件包根目录的 `package.toml` 是静态声明，不是部署配置。第一版只接受以下字段；除扩展内容外，未知内核字段一律报错，不能把拼写错误当成缺省值。下面是格式约定，实际支持范围见[项目进度](../../README.md)。
+
+| 位置 | 必填 | 可选 |
+|---|---|---|
+| 顶层 | `manifest_version`、`package` 表、非空 `modules` 表数组 | 无 |
+| `package` | `namespace`、`id`、`version` | `name`、`description` |
+| 每个模块 | `id`、`version`、`protocol`、`command` | `name`、`description`、`provides`、`requires`、`extensions` |
+| 每项 `requires` | `service`、`version` | `optional`，布尔值，默认 `false` |
+
+- `manifest_version` 是独立的正整数格式代际，第一版只接受整数 `1`，不从其他版本推断。身份、软件版本、协议版本、服务版本及展示字段都用字符串。
+- 包和模块的 `id` 都是单段局部名；依次与命名空间、包身份拼成[完整身份](#名称与身份)。同包内模块身份不得重复。展示信息不参与判断。
+- `command` 是非空字符串数组。第一项是相对包根目录的显式文件路径（如 `./worker` 或 `bin/worker`），不能是裸命令名、绝对路径、以 `/` 或 `/.` 结尾的目录形式，也不能含 `..` 路径段。各项不得含 NUL。其余参数原样传递，不经 Shell 拆词或展开。默认工作目录为包根目录，不搜索 `PATH`。字面校验不能证明文件存在、可执行或链接目标在包内，实际入口仍须在[安装与启动](management.md#安装升级与恢复)时核验。
+- `provides` 是从完整服务 ID 到非空版本数组的表。`requires` 是依赖表数组，每个模块对同一服务至多声明一次，不因主版本或可选性不同而放宽。两者省略均为空；包外提供者缺席不影响描述本身的合法性。
+- `modules.extensions` 的直接子键必须是合法的单段命名空间，值必须是表。表内允许应用自定义嵌套数据；宿主保留内容，不解释业务语义，也不据此启用模块或授予权限。省略时无扩展。
+
 ### 模块描述示例
 
-下面的计算器软件包包含一个算术服务提供者和一个消费者。字段布局仍是草案。
+下面的计算器软件包包含一个算术服务提供者和一个消费者。消费者另有一项可选的日志依赖。
 
 ```toml
+manifest_version = 1
+
 [package]
 namespace = "demo"
 id = "calculator"
@@ -76,6 +95,11 @@ command = ["./bin/consumer"]
 service = "demo.arithmetic"
 version = "1.1"
 optional = false
+
+[[modules.requires]]
+service = "demo.logging"
+version = "1.0"
+optional = true
 
 [modules.extensions.demo.panel]
 label = "计算器"
