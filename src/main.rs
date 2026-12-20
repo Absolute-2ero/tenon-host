@@ -6,6 +6,6 @@ fn main() -> ExitCode {
         println!("tenon {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    eprintln!("M0: only `tenon --version` is available; the runtime is not implemented.");
+    eprintln!("only `tenon --version` is available; the runtime is not implemented.");
     ExitCode::from(2)
 }

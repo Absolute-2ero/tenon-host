@@ -11,3 +11,6 @@ publish = false
 [[bin]]
 name = "tenon"
 path = "src/main.rs"
+
+[dependencies]
+semver = "1"
