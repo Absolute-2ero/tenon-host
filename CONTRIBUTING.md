@@ -4,6 +4,8 @@
 
 使用 Linux、Git、rustup 和可用的 C 链接器。进入项目根目录后，rustup 将按 [rust-toolchain.toml](rust-toolchain.toml) 选择已验证的稳定工具链。初始最低支持版本和固定验证版本相同，均为 Rust 1.91.1。无需改变用户的默认版本。软件版本使用 [semver](https://crates.io/crates/semver) 解析并比较优先级，避免自行维护预发布标识和构建元数据规则；标准库没有 SemVer 实现。仅启用默认特性，升级时复核最低 Rust 版本、依赖树和版本测试。
 
+软件包描述使用 [toml](https://crates.io/crates/toml) 的 `std`、`parse` 和 `serde` 特性读取结构化表。标准库没有 TOML 解析器；直接从表中取字段，便于先识别格式代际，再拒绝剩余的未知字段。无需单独依赖 `serde` 派生宏或启用 TOML 写入器。依赖升级时检查 `cargo tree --locked -e features`、扩展表值和非法输入用例。锁文件还可能包含未参与当前构建的可选包。
+
 ```bash
 rustup show active-toolchain
 cargo fmt --all -- --check

@@ -1,0 +1,12 @@
+manifest_version = 1
+
+[package]
+namespace = "demo"
+id = "minimal"
+version = "1.0.0"
+
+[[modules]]
+id = "worker"
+version = "0.2.0"
+protocol = "1.0"
+command = ["./worker"]

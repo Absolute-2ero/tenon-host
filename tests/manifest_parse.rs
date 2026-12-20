@@ -1,0 +1,178 @@
+use std::path::Path;
+use tenon_host::manifest::{LoadError, MAX_MANIFEST_BYTES, ManifestError, PackageManifest};
+
+const MINIMAL: &str = include_str!("fixtures/minimal/package.toml");
+
+#[test]
+fn directory_and_text_have_the_same_static_result() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/minimal");
+    let pkg = PackageManifest::read_from(&root).unwrap();
+    assert_eq!(pkg, MINIMAL.parse().unwrap());
+    assert_eq!(pkg.id().as_str(), "demo.minimal");
+    let worker = &pkg.modules()[0];
+    assert_eq!(worker.id.as_str(), "demo.minimal.worker");
+    assert_eq!(worker.command.program(), "./worker");
+    assert!(
+        worker.provides.is_empty() && worker.requires.is_empty() && worker.extensions.is_empty()
+    );
+    assert!(matches!(
+        PackageManifest::read_from(root.join("absent")),
+        Err(LoadError::Io(_))
+    ));
+}
+
+#[test]
+fn documented_calculator_parses_and_matches() {
+    let text = include_str!("../docs/architecture/model.md")
+        .split_once("```toml\n")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let pkg: PackageManifest = text.parse().unwrap();
+    let [provider, consumer] = pkg.modules() else {
+        panic!("expected two modules")
+    };
+    let required = &consumer.requires[0];
+    assert!(!required.optional);
+    assert!(consumer.requires[1].optional);
+    assert_eq!(
+        provider.provides[&required.service].matching(&required.version),
+        Some("1.2".parse().unwrap())
+    );
+    let panel = &consumer.extensions[&"demo".parse().unwrap()]["panel"];
+    assert_eq!(panel["label"].as_str(), Some("计算器"));
+}
+
+#[test]
+fn future_format_is_rejected_before_v1_fields_are_interpreted() {
+    let error = "manifest_version = 2\n[future]"
+        .parse::<PackageManifest>()
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        LoadError::Invalid {
+            source: ManifestError::UnsupportedFormat(2),
+            ..
+        }
+    ));
+    for prefix in [
+        "",
+        "manifest_version = '1'",
+        "manifest_version = true",
+        "manifest_version = 1.0",
+    ] {
+        assert!(
+            MINIMAL
+                .replace("manifest_version = 1", prefix)
+                .parse::<PackageManifest>()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn rejects_unknown_fields_at_every_core_level() {
+    for (text, expected) in [
+        (format!("extra = 1\n{MINIMAL}"), "extra"),
+        (
+            MINIMAL.replace("[package]", "[package]\nextra = 1"),
+            "package.extra",
+        ),
+        (format!("{MINIMAL}prog = 'x'"), "modules[0].prog"),
+        (
+            format!("{MINIMAL}[[modules.requires]]\nservice='a.b'\nversion='1.0'\noptionl=true"),
+            "modules[0].requires[0].optionl",
+        ),
+    ] {
+        let error = text.parse::<PackageManifest>().unwrap_err();
+        assert!(
+            matches!(error, LoadError::Field { ref path, .. } if path == expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn module_version_is_required_and_local_ids_cannot_override_ownership() {
+    for (old, new) in [
+        ("version = \"0.2.0\"", ""),
+        ("version = \"1.0.0\"", ""),
+        ("\"minimal\"", "'demo.minimal'"),
+        ("\"worker\"", "'other.pkg.worker'"),
+        ("protocol = \"1.0\"", "protocol = 1.0"),
+        ("protocol = \"1.0\"", "protocol = '01.0'"),
+        ("[\"./worker\"]", "['./worker', 2]"),
+        ("[\"./worker\"]", "['../worker']"),
+    ] {
+        let text = MINIMAL.replace(old, new);
+        assert_ne!(text, MINIMAL);
+        assert!(text.parse::<PackageManifest>().is_err(), "{text}");
+    }
+}
+
+#[test]
+fn checks_namespace_and_preserves_nested_values_without_interpreting_them() {
+    let text = format!(
+        "{MINIMAL}[modules.extensions.other]\nprotocol='opaque'\nitems=[{{ enabled=true, weight=1.5 }}]\n"
+    );
+    let pkg: PackageManifest = text.parse().unwrap();
+    let ext = &pkg.modules()[0].extensions[&"other".parse().unwrap()];
+    assert_eq!(ext["items"][0]["weight"].as_float(), Some(1.5));
+    assert_eq!(ext["protocol"].as_str(), Some("opaque"));
+    for suffix in [
+        "extensions = []",
+        "extensions.demo = 1",
+        "[modules.extensions.Bad]",
+        "[modules.extensions.'a.b']",
+    ] {
+        assert!(
+            format!("{MINIMAL}{suffix}")
+                .parse::<PackageManifest>()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn defaults_to_required_and_validates_offer_and_requirement_sets() {
+    let req = "[[modules.requires]]\nservice='other.service'\nversion='1.0'\n";
+    let pkg: PackageManifest = format!("{MINIMAL}{req}").parse().unwrap();
+    assert!(!pkg.modules()[0].requires[0].optional);
+    for suffix in [
+        "provides.'demo.calc'=[]",
+        "provides.'demo.calc'=['1.0','1.1']",
+        "provides.'demo.calc'=['1.0']\nprovides.'demo.calc'=['2.0']",
+        "requires={}",
+        &format!("{req}{req}"),
+        &format!("{req}optional='false'"),
+        "[[modules]]\nid='worker'\nversion='1.0.0'\nprotocol='1.0'\ncommand=['./other']",
+    ] {
+        assert!(
+            format!("{MINIMAL}{suffix}")
+                .parse::<PackageManifest>()
+                .is_err(),
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
+fn rejects_excess_bytes_and_does_not_echo_bad_values() {
+    let mut text = format!("{MINIMAL}#");
+    text.push_str(&"a".repeat(MAX_MANIFEST_BYTES - text.len()));
+    assert!(text.parse::<PackageManifest>().is_ok());
+    text.push('x');
+    assert!(matches!(
+        text.parse::<PackageManifest>(),
+        Err(LoadError::TooLarge)
+    ));
+    for text in [
+        "invalid = 'DO_NOT_ECHO".to_owned(),
+        MINIMAL.replace("./worker", "/DO_NOT_ECHO"),
+    ] {
+        let err = text.parse::<PackageManifest>().unwrap_err();
+        assert!(!format!("{err} {err:?}").contains("DO_NOT_ECHO"));
+    }
+}

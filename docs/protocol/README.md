@@ -40,7 +40,7 @@ Tenon Protocol 是宿主与本地模块进程之间的双向通信协议，用�
 宿主 → 消费者 `initialize`，消费者 → 宿主接受响应，然后消费者发起 `ready`，宿主确认。两个方向可分别使用编号 1。
 
 ```jsonl
-{"jsonrpc":"2.0","id":1,"method":"tenon.initialize","params":{"protocol":"1.0","module":{"id":"demo.calculator.consumer","version":"1.0.0"},"instance":"r8","config":{},"resources":{"package":"/opt/demo/calculator","data":"/var/lib/demo/consumer","cache":"/var/cache/demo/consumer","runtime":"/run/demo/r8"},"dependencies":[{"service":"demo.arithmetic","version":"1.1","revision":1,"bindings":[{"id":"b17","provider":"demo.calculator.main","version":"1.2"}]}]}}
+{"jsonrpc":"2.0","id":1,"method":"tenon.initialize","params":{"protocol":"1.0","module":{"id":"demo.calculator.consumer","version":"1.0.0"},"instance":"r8","config":{},"resources":{"package":"/opt/demo/calculator","data":"/var/lib/demo/consumer","cache":"/var/cache/demo/consumer","runtime":"/run/demo/r8"},"dependencies":[{"service":"demo.arithmetic","version":"1.1","revision":1,"bindings":[{"id":"b17","provider":"demo.calculator.main","version":"1.2"}]},{"service":"demo.logging","version":"1.0","revision":1,"bindings":[]}]}}
 {"jsonrpc":"2.0","id":1,"result":{}}
 {"jsonrpc":"2.0","id":1,"method":"tenon.ready","params":{}}
 {"jsonrpc":"2.0","id":1,"result":{}}
