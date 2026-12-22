@@ -1,0 +1,186 @@
+//! 单连接传输。按方向递增编号，读写任务不等待业务响应。
+use crate::deployment::{Launch, invalid};
+use serde_json::{Value, json};
+use std::{io, process::Stdio};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, Command},
+    sync::mpsc,
+    task::JoinHandle,
+};
+
+pub const LIMIT: usize = 1024 * 1024;
+const MAX: u64 = 9007199254740991;
+
+fn validate(v: &Value) -> io::Result<()> {
+    let id = v.get("id");
+    if v["jsonrpc"] != "2.0" || id.is_some_and(|i| !matches!(i.as_u64(), Some(1..=MAX))) {
+        return Err(invalid("invalid envelope"));
+    }
+    let result = v.get("result").is_some();
+    let error = v.get("error");
+    if let Some(m) = v.get("method") {
+        if m.as_str().is_none_or(str::is_empty)
+            || !v["params"].is_object()
+            || result
+            || error.is_some()
+        {
+            return Err(invalid("invalid request"));
+        }
+    } else if id.is_none()
+        || v.get("params").is_some()
+        || result == error.is_some()
+        || error.is_some_and(|e| !e["code"].is_i64() || !e["message"].is_string())
+    {
+        return Err(invalid("invalid response"));
+    }
+    Ok(())
+}
+
+pub fn encode(v: &Value) -> io::Result<Vec<u8>> {
+    validate(v)?;
+    let mut bytes = serde_json::to_vec(v)?;
+    if bytes.len() >= LIMIT {
+        return Err(invalid("frame exceeds 1 MiB"));
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub async fn read(input: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Value> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = input.fill_buf().await?;
+        if chunk.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let n = end.unwrap_or(chunk.len());
+        if bytes.len() + n >= LIMIT || chunk[..n].contains(&b'\r') {
+            return Err(invalid("invalid or oversized frame"));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        input.consume(n + usize::from(end.is_some()));
+        if end.is_some() {
+            let value = serde_json::from_slice(&bytes).map_err(|_| invalid("invalid JSON"))?;
+            validate(&value)?;
+            return Ok(value);
+        }
+    }
+}
+
+pub struct Peer {
+    pub child: Child,
+    launch: Launch,
+    pub incoming: mpsc::Receiver<io::Result<Value>>,
+    outgoing: mpsc::Sender<Vec<u8>>,
+    tasks: [JoinHandle<()>; 2],
+    next: u64,
+}
+
+impl Peer {
+    pub fn spawn(launch: Launch) -> io::Result<Self> {
+        if launch.context()["protocol"] != "1.0" {
+            return Err(invalid("unsupported protocol"));
+        }
+        let init = encode(
+            &json!({"jsonrpc":"2.0","method":"tenon.initialize","params":launch.context(),"id":1}),
+        )?;
+        let mut cmd = Command::from({
+            let mut c = std::process::Command::new(launch.command.get_program());
+            c.args(launch.command.get_args())
+                .current_dir(launch.command.get_current_dir().unwrap())
+                .env_clear();
+            c
+        });
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .process_group(0);
+        // SAFETY: fork 后仅执行 Linux 系统调用，保留 exec 错误管道至 exec。
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        let mut input = BufReader::new(child.stdout.take().unwrap());
+        let mut output = child.stdin.take().unwrap();
+        let (tx, incoming) = mpsc::channel(16);
+        let (outgoing, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let failed = tx.clone();
+        let reader = tokio::spawn(async move {
+            let mut last = 0;
+            loop {
+                let msg = read(&mut input).await.and_then(|v| {
+                    if v.get("method").is_some()
+                        && let Some(id) = v["id"].as_u64()
+                    {
+                        if id <= last {
+                            return Err(invalid("request ids must increase"));
+                        }
+                        last = id;
+                    }
+                    Ok(v)
+                });
+                let done = msg.is_err();
+                if tx.send(msg).await.is_err() || done {
+                    break;
+                }
+            }
+        });
+        let writer = tokio::spawn(async move {
+            while let Some(bytes) = rx.recv().await {
+                if let Err(e) = output.write_all(&bytes).await {
+                    let _ = failed.send(Err(e)).await;
+                    break;
+                }
+            }
+        });
+        outgoing
+            .try_send(init)
+            .map_err(|_| invalid("closed pipe"))?;
+        Ok(Self {
+            child,
+            launch,
+            incoming,
+            outgoing,
+            tasks: [reader, writer],
+            next: 2,
+        })
+    }
+    pub fn instance(&self) -> &str {
+        self.launch.params["instance"].as_str().unwrap()
+    }
+    pub fn send(&self, message: &Value) -> io::Result<()> {
+        self.outgoing
+            .try_send(encode(message)?)
+            .map_err(|_| io::ErrorKind::WouldBlock.into())
+    }
+    pub fn request(&mut self, method: &str, params: Value) -> io::Result<u64> {
+        if self.outgoing.capacity() <= 8 && method == "tenon.invoke" {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let id = self.next;
+        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        self.next += 1;
+        Ok(id)
+    }
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort()
+        }
+    }
+}

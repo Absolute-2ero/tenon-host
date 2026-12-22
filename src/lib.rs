@@ -3,4 +3,5 @@
 pub mod deployment;
 pub mod identity;
 pub mod manifest;
+pub mod rpc;
 pub mod version;
