@@ -1,0 +1,78 @@
+mod common;
+use common::worker;
+#[path = "common/cluster.rs"]
+mod cluster;
+use cluster::*;
+use tenon_host::{discovery::*, lifecycle::State};
+#[test]
+fn alternatives_break_cycle() {
+    let mut all = Catalog::from([
+        (id("a"), entry("a", "y", "x")),
+        (id("b"), entry("b", "x", "y")),
+    ]);
+    assert_eq!(blocked(&all).len(), 2);
+    all.insert(id("c"), entry("c", "x", ""));
+    assert!(blocked(&all).is_empty());
+}
+#[test]
+fn full_snapshots_or_disconnect() {
+    let mut c = entry("c", "", "x");
+    c.module.requires[0].optional = true;
+    let mut view = View::new("r0123456789abcdef0123456789abcdef");
+    let mut ready = Ready::new();
+    let mut all = Catalog::new();
+    view.refresh(&c, &all, &ready).unwrap();
+    assert_eq!(
+        view.query("demo.x").unwrap()["bindings"],
+        serde_json::json!([])
+    );
+    let p = entry("p", "x", "");
+    for i in 0..12000 {
+        let k = id(&format!("provider{i}"));
+        let mut provider = p.clone();
+        provider.module.id = k.clone();
+        ready.insert(k.clone(), format!("r{i}"));
+        all.insert(k, provider);
+        if i == 0 {
+            assert_eq!(
+                view.refresh(&c, &all, &ready).unwrap()[0]["params"]["revision"],
+                2
+            );
+        }
+    }
+    assert!(view.refresh(&c, &all, &ready).is_err());
+    assert!(view.query("demo.x").is_none());
+}
+const READY: &str = r#"
+send(id=1,result={})
+send(id=1,method="tenon.ready",params={})
+for line in sys.stdin:
+ if json.loads(line).get("method")=="tenon.shutdown": break
+"#;
+#[tokio::test]
+async fn loss_before_and_after_ready() {
+    for stage in [State::Starting, State::Ready] {
+        let t = tempfile::tempdir().unwrap();
+        let delayed = format!("time.sleep(0.1)\n{READY}");
+        let mut h = host(
+            t.path(),
+            vec![
+                (entry("p", "x", ""), READY),
+                (entry("c", "", "x"), &delayed),
+            ],
+        );
+        let c = id("c");
+        let p = id("p");
+        until(&mut h, |h| h.state(&c) == stage).await;
+        let old = h.instance(&c).unwrap().to_string();
+        assert!(h.set_enabled(&p, false, false).is_err());
+        let grants = h.catalog()[&p].grants.clone();
+        h.authorize(&p, Grants::default()).unwrap();
+        assert_eq!(h.state(&c), State::Stopping);
+        h.authorize(&p, grants).unwrap();
+        until(&mut h, |h| h.state(&c) == State::Ready).await;
+        assert_ne!(h.instance(&c), Some(old.as_str()));
+        assert!(h.fault(&c).is_none());
+        h.shutdown().await;
+    }
+}
