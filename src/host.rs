@@ -5,6 +5,7 @@ use crate::{
     identity::ModuleId,
     lifecycle::{Instance, Retry, State, reject, success},
 };
+mod routing;
 use serde_json::Value;
 use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
 use tokio::{task::JoinHandle, time::Instant};
@@ -12,6 +13,7 @@ use tokio::{task::JoinHandle, time::Instant};
 struct Live {
     process: Instance,
     view: View,
+    drain: Option<(Instant, &'static str)>,
 }
 #[derive(Default)]
 struct Slot {
@@ -28,6 +30,7 @@ pub struct Host {
     paths: BTreeMap<ModuleId, PathBuf>,
     slots: BTreeMap<ModuleId, Slot>,
     ready: Ready,
+    calls: routing::Calls,
     pub grace: Duration,
     pub startup: Duration,
 }
@@ -52,6 +55,7 @@ impl Host {
             paths,
             slots,
             ready: Ready::new(),
+            calls: Default::default(),
             grace: Duration::from_secs(10),
             startup: Duration::from_secs(30),
         })
@@ -108,7 +112,7 @@ impl Host {
         if !on {
             self.ready.remove(id);
             self.reconcile();
-            self.retire(id, "disabled");
+            self.drain(id, "disabled");
         }
         Ok(())
     }
@@ -121,6 +125,14 @@ impl Host {
             s.retiring = Some(tokio::spawn(async move {
                 live.process.shutdown(reason, grace).await
             }));
+        }
+    }
+    fn drain(&mut self, id: &ModuleId, reason: &'static str) {
+        self.ready.remove(id);
+        if let Some(live) = self.slots.get_mut(id).unwrap().live.as_mut() {
+            live.process.stop();
+            live.drain
+                .get_or_insert((Instant::now() + self.grace, reason));
         }
     }
     fn fail(&mut self, id: &ModuleId, e: io::Error) {
@@ -140,7 +152,7 @@ impl Host {
             for (id, slot) in &mut self.slots {
                 let Some(live) = &mut slot.live else { continue };
                 let e = &self.catalog[id];
-                if !e.enabled {
+                if !e.enabled || live.drain.is_some() {
                     continue;
                 }
                 if !e.satisfied(&self.catalog, &self.ready) {
@@ -164,7 +176,7 @@ impl Host {
                 break;
             }
             for id in lost {
-                self.retire(&id, "dependency_lost")
+                self.drain(&id, "dependency_lost")
             }
             for (id, e) in failed {
                 self.fail(&id, e)
@@ -183,9 +195,13 @@ impl Host {
         Ok(Live {
             process: Instance::start(l, self.startup)?,
             view,
+            drain: None,
         })
     }
     fn message(&mut self, id: &ModuleId, v: Value) -> io::Result<()> {
+        if self.route(id, &v)? {
+            return Ok(());
+        }
         let Some(req) = v["id"].as_u64() else {
             return Ok(());
         };
@@ -202,6 +218,7 @@ impl Host {
         live.process.peer.send(&reply)
     }
     pub async fn tick(&mut self) {
+        self.expire();
         let keys: Vec<_> = self.slots.keys().cloned().collect();
         for id in &keys {
             let slot = self.slots.get_mut(id).unwrap();
@@ -215,7 +232,7 @@ impl Host {
                 }
                 slot.retiring = None;
             }
-            if !self.catalog[id].enabled {
+            if !self.catalog[id].enabled && slot.live.is_none() {
                 continue;
             }
             if slot.live.is_none() {
@@ -236,6 +253,16 @@ impl Host {
                 continue;
             }
             let live = slot.live.as_mut().unwrap();
+            if let Some((end, why)) = live.drain
+                && (end <= Instant::now()
+                    || !self
+                        .calls
+                        .values()
+                        .any(|c| &c.source == id || &c.target == id))
+            {
+                self.retire(id, why);
+                continue;
+            }
             let before = live.process.state();
             let result = live.process.poll(true);
             let activated = before != live.process.state();
@@ -248,7 +275,11 @@ impl Host {
                 Some(v) => self.message(id, v),
                 None => Ok(()),
             }) {
-                self.fail(id, e);
+                if self.state(id) == State::Stopping {
+                    self.retire(id, "stopping")
+                } else {
+                    self.fail(id, e);
+                }
                 self.reconcile();
             }
         }
@@ -257,7 +288,27 @@ impl Host {
     pub async fn shutdown(&mut self) {
         let ids: Vec<_> = self.slots.keys().cloned().collect();
         for id in &ids {
-            self.retire(id, "host_shutdown");
+            self.drain(id, "host_shutdown");
+        }
+        while self.slots.values().any(|s| s.live.is_some()) {
+            self.expire();
+            for id in &ids {
+                if let Some(live) = self.slots.get_mut(id).unwrap().live.as_mut() {
+                    if live.drain.unwrap().0 <= Instant::now()
+                        || !self
+                            .calls
+                            .values()
+                            .any(|c| &c.source == id || &c.target == id)
+                    {
+                        self.retire(id, "host_shutdown");
+                        continue;
+                    }
+                    if let Ok(Some(v)) = live.process.poll(false) {
+                        let _ = self.message(id, v);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         for s in self.slots.values_mut() {
             if let Some(t) = s.retiring.take() {

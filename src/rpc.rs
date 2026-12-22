@@ -69,11 +69,15 @@ pub async fn read(input: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Value> 
     }
 }
 
+enum Frame {
+    Encoded(Vec<u8>),
+    Invoke(Value, tokio::time::Instant),
+}
 pub struct Peer {
     pub child: Child,
     launch: Launch,
     pub incoming: mpsc::Receiver<io::Result<Value>>,
-    outgoing: mpsc::Sender<Vec<u8>>,
+    outgoing: mpsc::Sender<Frame>,
     tasks: [JoinHandle<()>; 2],
     next: u64,
 }
@@ -117,7 +121,7 @@ impl Peer {
         let mut input = BufReader::new(child.stdout.take().unwrap());
         let mut output = child.stdin.take().unwrap();
         let (tx, incoming) = mpsc::channel(16);
-        let (outgoing, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let (outgoing, mut rx) = mpsc::channel::<Frame>(64);
         let failed = tx.clone();
         let reader = tokio::spawn(async move {
             let mut last = 0;
@@ -140,7 +144,26 @@ impl Peer {
             }
         });
         let writer = tokio::spawn(async move {
-            while let Some(bytes) = rx.recv().await {
+            while let Some(frame) = rx.recv().await {
+                let bytes = match frame {
+                    Frame::Encoded(bytes) => bytes,
+                    Frame::Invoke(mut message, deadline) => {
+                        let remaining = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .as_millis();
+                        if remaining == 0 {
+                            continue;
+                        }
+                        message["params"]["timeout_ms"] = json!(remaining);
+                        match encode(&message) {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                let _ = failed.send(Err(e)).await;
+                                break;
+                            }
+                        }
+                    }
+                };
                 if let Err(e) = output.write_all(&bytes).await {
                     let _ = failed.send(Err(e)).await;
                     break;
@@ -148,7 +171,7 @@ impl Peer {
             }
         });
         outgoing
-            .try_send(init)
+            .try_send(Frame::Encoded(init))
             .map_err(|_| invalid("closed pipe"))?;
         Ok(Self {
             child,
@@ -164,7 +187,7 @@ impl Peer {
     }
     pub fn send(&self, message: &Value) -> io::Result<()> {
         self.outgoing
-            .try_send(encode(message)?)
+            .try_send(Frame::Encoded(encode(message)?))
             .map_err(|_| io::ErrorKind::WouldBlock.into())
     }
     pub fn request(&mut self, method: &str, params: Value) -> io::Result<u64> {
@@ -172,7 +195,20 @@ impl Peer {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let id = self.next;
-        self.send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        if method == "tenon.invoke" {
+            let ms = message["params"]["timeout_ms"]
+                .as_u64()
+                .filter(|n| *n <= 30000)
+                .ok_or(invalid("invalid timeout"))?;
+            let end = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+            encode(&message)?;
+            self.outgoing
+                .try_send(Frame::Invoke(message, end))
+                .map_err(|_| io::ErrorKind::WouldBlock)?;
+        } else {
+            self.send(&message)?;
+        }
         self.next += 1;
         Ok(id)
     }
