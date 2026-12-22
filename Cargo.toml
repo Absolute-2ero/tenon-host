@@ -24,3 +24,7 @@ tempfile = "3"
 [dependencies.tokio]
 version = "1"
 features = ["rt", "macros", "io-util", "process", "sync", "time", "signal"]
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]

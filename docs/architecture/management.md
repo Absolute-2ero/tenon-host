@@ -62,3 +62,44 @@ Application 主要是发行与装配概念，没有内核特权主模块。发�
 ## Linux 实现边界
 
 M3 对运行目录本身加独占锁。使用稳定、可信的本地路径，目录及部署文件要求有效用户所有且组和其他用户不可写，配置拒绝链接，单文件最多 1 MiB。tenon.toml 暂只接受空表。模块配置缺省为空对象，仅接受字符串、布尔值、安全整数、有限浮点、数组与表，拒绝日期及非有限数。程序环境清空，暂不发放秘密。正常释放启动上下文时回收实例目录，异常断电可能留下旧目录，后续不复用。
+
+## M8 本地管理
+
+在 Linux 本地文件系统中使用受信任的运行目录，目录上级也应由管理员控制。以下命令使用示例包和路径，假定包内的两个可执行文件已实现协议 1.0。先审查来源、入口、系统要求和服务声明。inspect 只读描述和入口，安装时对暂存副本重新校验。审批期间不得替换源目录。
+
+```bash
+tenon --root ./runtime inspect ./calculator
+tenon --root ./runtime install ./calculator --approve
+tenon --root ./runtime grant demo.calculator.main provide demo.arithmetic
+tenon --root ./runtime grant demo.calculator.consumer consume demo.arithmetic
+tenon --root ./runtime enable demo.calculator.main
+tenon --root ./runtime enable demo.calculator.consumer
+tenon --root ./runtime status
+tenon --root ./runtime run
+```
+
+- 安装只接受本地目录，拒绝符号链接、硬链接、特权文件和特殊文件。--approve 表示管理员已审查程序。安装后默认停用且无授权，grant 只接受已声明的服务。revoke 采用同样参数。新增或改变声明不继承旧许可。
+- run 持有独占锁。启动它的管理者独占标准输入，可逐行输入 status、enable、disable、grant、revoke 和 stop。模块使用新建管道，执行前关闭额外 FD。不要将模块输出或不可信流接入管理标准输入。没有监听端口或共享管理套接字。标准输入关闭后可用 SIGINT 或 SIGTERM 退出。该边界依赖受信任的本机进程和受保护的操作系统会话。
+- 默认拒绝破坏必要依赖的停用。disable MODULE --cascade 允许连带停止，保留依赖者的启用意图。安装、升级、卸载需要先停止宿主，已运行的宿主会持锁拒绝第二个管理进程。
+
+### 升级与恢复命令
+
+```bash
+tenon --root ./runtime inspect ./calculator-v2
+tenon --root ./runtime upgrade ./calculator-v2 --approve --compatible
+tenon --root ./runtime status
+tenon --root ./runtime recover
+tenon --root ./runtime uninstall demo.calculator
+```
+
+--compatible 由管理员确认新程序能够读取现有存储。升级只接受同身份、更高 SemVer 优先级的包，必须先停用将被移除的模块。权限变化会导致必要依赖无法满足时，先停用相关消费者，升级后重新审查、授权并启用。卸载也支持显式 --cascade。卸载不清除配置、缓存、数据或外部数据库。
+
+管理记录 state/deployment.json 使用格式 1。版本目录带随机后缀以隔离中断残留。先同步程序文件、目录和父目录，再写临时记录、同步文件、原子重命名、同步状态目录。每次切换只读取一份记录。
+
+| 持久化状态 | 处理 |
+|---|---|
+| 切换前 | 仍然使用旧版本。意外断电可能残留未引用的暂存文件，不能据此启用程序 |
+| pending | 新版本已生效，记录保留旧版本和原启用及授权状态。upgrade 启动原先启用的目标及其依赖候选，等待目标 Ready，验证后停止。中断后使用 recover 重做验证，或 run 验证后继续工作 |
+| garbage | 验证已完成或已卸载。只清理记录列出的旧程序，清理中断下次继续 |
+
+无法验证时保留 pending 并报错。检查模块部署配置、运行环境和业务存储后再恢复。程序本身不可恢复时需要管理员使用经验证的备份处置，不提供自动降级或数据回滚。进程终止测试覆盖切换后的中断，未模拟磁盘控制器掉电。

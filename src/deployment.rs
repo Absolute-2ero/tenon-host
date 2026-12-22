@@ -13,7 +13,7 @@ pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn owned(path: &Path, directory: bool) -> io::Result<()> {
+pub(crate) fn owned(path: &Path, directory: bool) -> io::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     // SAFETY: geteuid 无参数，无内存前置条件。
     if (if directory {

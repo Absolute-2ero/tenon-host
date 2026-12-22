@@ -28,7 +28,11 @@ pub type Catalog = BTreeMap<ModuleId, Entry>;
 pub type Ready = BTreeMap<ModuleId, String>;
 
 impl Entry {
-    fn eligible(&self, req: &ServiceRequirement, other: &Entry) -> Option<ServiceVersion> {
+    pub(crate) fn eligible(
+        &self,
+        req: &ServiceRequirement,
+        other: &Entry,
+    ) -> Option<ServiceVersion> {
         if !self.grants.consume.contains(&req.service)
             || !other.enabled
             || !other.grants.provide.contains(&req.service)
@@ -134,6 +138,16 @@ impl View {
             .values()
             .flat_map(|s| &s.bindings)
             .find(|b| b.id == id)
+    }
+    pub(crate) fn required_providers(&self, entry: &Entry) -> BTreeSet<ModuleId> {
+        entry
+            .module
+            .requires
+            .iter()
+            .filter(|r| !r.optional)
+            .filter_map(|r| self.snapshots.get(&r.service))
+            .flat_map(|s| s.bindings.iter().map(|b| b.provider.clone()))
+            .collect()
     }
     pub fn query(&self, service: &str) -> Option<Value> {
         if !self.valid {

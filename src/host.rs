@@ -13,6 +13,7 @@ use tokio::{task::JoinHandle, time::Instant};
 struct Live {
     process: Instance,
     view: View,
+    wait_for: std::collections::BTreeSet<ModuleId>,
     drain: Option<(Instant, &'static str)>,
 }
 #[derive(Default)]
@@ -111,8 +112,8 @@ impl Host {
         s.retry = Retry::default();
         if !on {
             self.ready.remove(id);
-            self.reconcile();
             self.drain(id, "disabled");
+            self.reconcile();
         }
         Ok(())
     }
@@ -129,6 +130,18 @@ impl Host {
     }
     fn drain(&mut self, id: &ModuleId, reason: &'static str) {
         self.ready.remove(id);
+        // 只沿本轮已经摘除的必要提供者建立等待边，按传播顺序避免形成环。
+        if reason == "dependency_lost"
+            && let Some(l) = &self.slots[id].live
+        {
+            for p in l.view.required_providers(&self.catalog[id]) {
+                if let Some(upstream) = self.slots.get_mut(&p).and_then(|s| s.live.as_mut())
+                    && upstream.drain.is_some()
+                {
+                    upstream.wait_for.insert(id.clone());
+                }
+            }
+        }
         if let Some(live) = self.slots.get_mut(id).unwrap().live.as_mut() {
             live.process.stop();
             live.drain
@@ -196,6 +209,7 @@ impl Host {
             process: Instance::start(l, self.startup)?,
             view,
             drain: None,
+            wait_for: Default::default(),
         })
     }
     fn message(&mut self, id: &ModuleId, v: Value) -> io::Result<()> {
@@ -207,6 +221,7 @@ impl Host {
         };
         let live = self.slots[id].live.as_ref().unwrap();
         let reply = match v["method"].as_str() {
+            Some("tenon.services") if live.drain.is_some() => reject(req, -32008, "invalid_state"),
             Some("tenon.services") => v["params"]["service"]
                 .as_str()
                 .and_then(|s| live.view.query(s))
@@ -221,6 +236,10 @@ impl Host {
         self.expire();
         let keys: Vec<_> = self.slots.keys().cloned().collect();
         for id in &keys {
+            let waiting = self.slots[id]
+                .live
+                .as_ref()
+                .is_some_and(|l| l.wait_for.iter().any(|k| self.state(k) == State::Stopping));
             let slot = self.slots.get_mut(id).unwrap();
             if let Some(task) = &mut slot.retiring {
                 if !task.is_finished() {
@@ -255,10 +274,11 @@ impl Host {
             let live = slot.live.as_mut().unwrap();
             if let Some((end, why)) = live.drain
                 && (end <= Instant::now()
-                    || !self
-                        .calls
-                        .values()
-                        .any(|c| &c.source == id || &c.target == id))
+                    || (!waiting
+                        && !self
+                            .calls
+                            .values()
+                            .any(|c| &c.source == id || &c.target == id)))
             {
                 self.retire(id, why);
                 continue;

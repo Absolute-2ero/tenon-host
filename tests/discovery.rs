@@ -76,3 +76,30 @@ async fn loss_before_and_after_ready() {
         h.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn cascade_keeps_consumer_enabled_and_stops_it_first() {
+    let t = tempfile::tempdir().unwrap();
+    let p = id("a");
+    let c = id("z");
+    let provider = format!(
+        "{READY}\nif os.path.exists('../demo.minimal.z/closed'):open('ordered','w').close()"
+    );
+    let consumer = format!("{READY}\ntime.sleep(.03)\nopen('closed','w').close()");
+    let mut h = host(
+        t.path(),
+        vec![
+            (entry("a", "x", ""), &provider),
+            (entry("z", "", "x"), &consumer),
+        ],
+    );
+    until(&mut h, |h| h.state(&c) == State::Ready).await;
+    h.set_enabled(&p, false, true).unwrap();
+    until(&mut h, |h| {
+        h.state(&p) == State::Stopped && h.state(&c) == State::Waiting
+    })
+    .await;
+    assert!(t.path().join("demo.minimal.a/ordered").exists());
+    assert!(h.catalog()[&c].enabled);
+    h.shutdown().await;
+}
