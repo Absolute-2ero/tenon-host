@@ -37,3 +37,7 @@ cargo build --locked --release
 ## M0 评审入口
 
 先看 [Cargo 清单](Cargo.toml)、[库入口](src/lib.rs)、[命令入口](src/main.rs) 和 [CLI 冒烟测试](tests/cli.rs)，再从[决策索引](docs/decisions/README.md)按主题核对设计。版本查询仅验证打包与执行链路；不要把它当作进程管理或 RPC 已可用的证据。
+
+## 运行时依赖
+
+M3 使用 serde_json 表示协议值并启用浮点往返，libc 读取 Linux 有效身份及无跟随标志，测试用 tempfile 管理隔离目录。标准库缺少对应的 JSON 编码、有效 UID 和安全临时目录接口。升级须核对 Linux ABI、数值边界、最低工具链和依赖特性。
