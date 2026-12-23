@@ -34,7 +34,12 @@ fn control(host: &mut Host, root: &Path, state: &mut StateFile, line: &str) -> i
         ["stop"] => return Ok(true),
         ["status"] => {
             for id in host.catalog().keys() {
-                println!("{id} {:?} {:?}", host.state(id), host.fault(id));
+                println!(
+                    "{id} {:?} {:?} shutdown={:?}",
+                    host.state(id),
+                    host.fault(id),
+                    host.last_shutdown(id)
+                );
             }
             return Ok(false);
         }
@@ -48,39 +53,70 @@ fn control(host: &mut Host, root: &Path, state: &mut StateFile, line: &str) -> i
     };
     let id = next.change(&args)?;
     let (new, _) = next.deployment(root)?;
-    if args[0] == "enable" || args[0] == "disable" {
+    let toggle = matches!(args[0], "enable" | "disable");
+    if toggle {
         if args[0] == "disable" && args.len() == 2 {
             protect(host.catalog(), &new)?;
         }
-        host.set_enabled(&id, new[&id].enabled, args.len() == 3)?;
-    } else {
-        host.authorize(&id, new[&id].grants.clone())?;
+        host.check_enabled(&id, new[&id].enabled, args.len() == 3)?;
     }
-    storage::save(root, &next)?;
+    // 同一串行事件内保存后再生效。持久化或发布失败（包括 rename 后的 fsync）
+    // 都不能按普通输入错误继续运行，必须停止宿主并从磁盘重新核对。
+    storage::save(root, &next).map_err(io::Error::other)?;
+    if toggle {
+        host.set_enabled(&id, new[&id].enabled, args.len() == 3)
+    } else {
+        host.authorize(&id, new[&id].grants.clone())
+    }
+    .map_err(io::Error::other)?;
     *state = next;
     Ok(false)
 }
 
-async fn verify(host: &mut Host, root: &Path, state: &mut StateFile) -> io::Result<()> {
-    let Some(up) = &state.pending else {
+// 允许依赖链分批就绪。每个相关模块只有首次 Ready 能为下一层争取启动时间。
+struct Verification {
+    seen: BTreeSet<ModuleId>,
+    interval: Duration,
+    end: Instant,
+}
+impl Verification {
+    fn new(interval: Duration, now: Instant) -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            interval,
+            end: now + interval,
+        }
+    }
+    fn observe(&mut self, id: &ModuleId, now: Instant) {
+        if self.seen.insert(id.clone()) {
+            self.end = now + self.interval;
+        }
+    }
+}
+
+async fn verify(
+    host: &mut Host,
+    root: &Path,
+    state: &mut StateFile,
+    targets: &BTreeSet<ModuleId>,
+    selected: &BTreeSet<ModuleId>,
+) -> io::Result<()> {
+    if state.pending.is_none() {
         return Ok(());
-    };
-    let targets: Vec<_> = state.active[&up.package]
-        .modules
-        .iter()
-        .filter(|(_, p)| p.enabled)
-        .map(|(name, _)| {
-            name.parse::<ModuleId>()
-                .map_err(|_| invalid("invalid module"))
-        })
-        .collect::<io::Result<_>>()?;
-    let end = Instant::now() + host.startup;
+    }
+    let mut progress = Verification::new(host.startup, Instant::now());
     loop {
         host.tick().await;
         if targets.iter().all(|id| host.state(id) == State::Ready) {
             break;
         }
-        if Instant::now() >= end || targets.iter().any(|id| host.state(id) == State::Failed) {
+        let now = Instant::now();
+        for id in selected {
+            if host.state(id) == State::Ready {
+                progress.observe(id, now);
+            }
+        }
+        if now >= progress.end || targets.iter().any(|id| host.state(id) == State::Failed) {
             return Err(invalid("upgrade unverified: repair deployment and recover"));
         }
         sleep(Duration::from_millis(5)).await;
@@ -103,8 +139,10 @@ pub(super) async fn run(
     let mut interrupt = signal(SignalKind::interrupt())?;
     // 离线验证只启动升级目标及其声明可见的候选，避免触发无关自主任务。
     let mut catalog = catalog;
-    if verify_only && let Some(up) = &state.pending {
-        let mut selected: BTreeSet<_> = catalog
+    let mut targets = BTreeSet::new();
+    let mut selected = BTreeSet::new();
+    if let Some(up) = &state.pending {
+        targets = catalog
             .keys()
             .filter(|id| {
                 state.active[&up.package]
@@ -114,6 +152,7 @@ pub(super) async fn run(
             })
             .cloned()
             .collect();
+        selected.clone_from(&targets);
         loop {
             let before = selected.len();
             for id in selected.clone() {
@@ -128,13 +167,19 @@ pub(super) async fn run(
                 break;
             }
         }
+    }
+    if verify_only {
         for (id, entry) in &mut catalog {
             entry.enabled &= selected.contains(id);
         }
     }
     let mut host = Host::new(root, catalog, paths)?;
     let result = async {
-        verify(&mut host, &dir, &mut state).await?;
+        tokio::select! {
+            result=verify(&mut host,&dir,&mut state,&targets,&selected)=>result?,
+            _=term.recv()=>return Err(io::ErrorKind::Interrupted.into()),
+            _=interrupt.recv()=>return Err(io::ErrorKind::Interrupted.into()),
+        }
         if verify_only {
             return Ok(());
         }
@@ -157,4 +202,22 @@ pub(super) async fn run(
     .await;
     host.shutdown().await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn chain_progress_is_bounded_and_not_renewed_by_restarting_one_module() {
+        let start = Instant::now();
+        let mut progress = Verification::new(Duration::from_secs(30), start);
+        let provider = "demo.pkg.provider".parse().unwrap();
+        let consumer = "demo.pkg.consumer".parse().unwrap();
+        progress.observe(&provider, start + Duration::from_secs(20));
+        assert!(start + Duration::from_secs(40) < progress.end);
+        progress.observe(&provider, start + Duration::from_secs(39));
+        assert_eq!(progress.end, start + Duration::from_secs(50));
+        progress.observe(&consumer, start + Duration::from_secs(40));
+        assert_eq!(progress.end, start + Duration::from_secs(70));
+    }
 }

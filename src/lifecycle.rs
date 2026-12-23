@@ -1,7 +1,7 @@
 //! 每实例状态转换由宿主串行驱动，退出回收可单独调度。
 use crate::{
     deployment::{Launch, invalid},
-    rpc::Peer,
+    rpc::{Incoming, Peer},
 };
 use serde_json::{Value, json};
 use std::{collections::VecDeque, io, time::Duration};
@@ -37,6 +37,16 @@ impl Retry {
         self.attempts.push_back(now);
         Some(now + delay)
     }
+}
+
+/// Ok 表示已回收；只有 Graceful 同时证明收到正确应答且主进程正常退出。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shutdown {
+    Graceful,
+    SendFailed,
+    Unacknowledged,
+    AbnormalExit,
+    Forced,
 }
 
 pub struct Instance {
@@ -89,6 +99,9 @@ impl Instance {
     }
     /// 一次最多消费一帧。其余方法交回服务目录和路由层。
     pub fn poll(&mut self, dependencies_ok: bool) -> io::Result<Option<Value>> {
+        Ok(self.poll_timed(dependencies_ok)?.map(|v| v.value))
+    }
+    pub(crate) fn poll_timed(&mut self, dependencies_ok: bool) -> io::Result<Option<Incoming>> {
         if !dependencies_ok {
             self.stop();
         }
@@ -121,16 +134,45 @@ impl Instance {
         }
         Ok(None)
     }
-    pub async fn shutdown(mut self, reason: &str, grace: Duration) -> io::Result<()> {
+    pub async fn shutdown(mut self, reason: &str, grace: Duration) -> io::Result<Shutdown> {
         self.stop();
-        let _ = self.peer.request(
+        let end = Instant::now() + grace;
+        let request = self.peer.request(
             "tenon.shutdown",
             json!({"reason":reason,"timeout_ms":grace.as_millis()}),
         );
-        if timeout(grace, self.peer.child.wait()).await.is_err() {
-            signal(self.group, libc::SIGTERM)?;
-            let _ = timeout(Duration::from_millis(200), self.peer.child.wait()).await;
+        let mut acknowledged = false;
+        if let Ok(id) = request {
+            while let Ok(Some(Ok(msg))) =
+                tokio::time::timeout_at(end, self.peer.incoming.recv()).await
+            {
+                if msg.get("method").is_none() && msg["id"] == id {
+                    acknowledged = msg["result"].is_object();
+                    break;
+                }
+                if let Some(req) = msg["id"].as_u64()
+                    && msg.get("method").is_some()
+                {
+                    let _ = self.peer.send(&reject(req, -32008, "invalid_state"));
+                }
+                if Instant::now() >= end {
+                    break;
+                }
+            }
         }
+        let exit = tokio::time::timeout_at(end, self.peer.child.wait()).await;
+        let outcome = match exit {
+            Err(_) => {
+                signal(self.group, libc::SIGTERM)?;
+                let _ = timeout(Duration::from_millis(200), self.peer.child.wait()).await;
+                Shutdown::Forced
+            }
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(_)) if request.is_err() => Shutdown::SendFailed,
+            Ok(Ok(status)) if !status.success() => Shutdown::AbnormalExit,
+            Ok(Ok(_)) if !acknowledged => Shutdown::Unacknowledged,
+            Ok(Ok(_)) => Shutdown::Graceful,
+        };
         signal(self.group, libc::SIGKILL)?;
         self.peer.child.wait().await?;
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -141,7 +183,7 @@ impl Instance {
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() == Some(libc::ECHILD) {
                     self.group = 0;
-                    return Ok(());
+                    return Ok(outcome);
                 }
                 if e.kind() != io::ErrorKind::Interrupted {
                     return Err(e);

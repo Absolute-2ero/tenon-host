@@ -104,6 +104,7 @@ pub struct Binding {
     pub version: ServiceVersion,
 }
 struct Snapshot {
+    authorized: bool,
     revision: u64,
     bindings: Vec<Binding>,
 }
@@ -155,6 +156,7 @@ impl View {
         }
         self.snapshots
             .get(&service.parse::<ServiceId>().ok()?)
+            .filter(|snapshot| snapshot.authorized)
             .map(Snapshot::value)
     }
     pub fn refresh(
@@ -171,6 +173,7 @@ impl View {
         for req in &entry.module.requires {
             let service = &req.service;
             let previous = self.snapshots.get(service);
+            let authorized = entry.grants.consume.contains(service);
             let mut bindings = vec![];
             for (provider, instance) in ready {
                 let Some(version) = all.get(provider).and_then(|p| entry.eligible(req, p)) else {
@@ -206,10 +209,11 @@ impl View {
             if bindings.is_empty() && !req.optional {
                 return Err(invalid("required service unavailable"));
             }
-            if previous.is_some_and(|s| s.bindings == bindings) {
+            if previous.is_some_and(|s| s.bindings == bindings && s.authorized == authorized) {
                 continue;
             }
             let snapshot = Snapshot {
+                authorized,
                 revision: previous.map_or(1, |s| s.revision + 1),
                 bindings,
             };
@@ -230,9 +234,15 @@ impl View {
     pub fn initial(&self, entry: &Entry) -> io::Result<Value> {
         let mut deps = vec![];
         for r in &entry.module.requires {
+            // initialize 保留已声明的可选项，未授权时仅交付空绑定；主动查询另行鉴权。
+            if !self.valid {
+                return Err(invalid("invalidated subscription"));
+            }
             let mut v = self
-                .query(r.service.as_str())
-                .ok_or(invalid("missing subscription"))?;
+                .snapshots
+                .get(&r.service)
+                .ok_or(invalid("missing subscription"))?
+                .value();
             v["service"] = json!(r.service.as_str());
             v["version"] = json!(r.version.to_string());
             deps.push(v);

@@ -1,7 +1,8 @@
 //! 单连接传输。按方向递增编号，读写任务不等待业务响应。
 use crate::deployment::{Launch, invalid};
 use serde_json::{Value, json};
-use std::{io, process::Stdio};
+use std::{io, process::Stdio, time::Duration};
+use tokio::time::{Instant, timeout};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
@@ -73,10 +74,23 @@ enum Frame {
     Encoded(Vec<u8>),
     Invoke(Value, tokio::time::Instant),
 }
+/// 完整收帧后、等待接收队列空位前的单调时刻。
+#[derive(Debug)]
+pub struct Incoming {
+    pub received_at: Instant,
+    pub value: Value,
+}
+impl std::ops::Deref for Incoming {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        &self.value
+    }
+}
+
 pub struct Peer {
     pub child: Child,
     launch: Launch,
-    pub incoming: mpsc::Receiver<io::Result<Value>>,
+    pub incoming: mpsc::Receiver<io::Result<Incoming>>,
     outgoing: mpsc::Sender<Frame>,
     tasks: [JoinHandle<()>; 2],
     next: u64,
@@ -84,6 +98,9 @@ pub struct Peer {
 
 impl Peer {
     pub fn spawn(launch: Launch) -> io::Result<Self> {
+        Self::spawn_with_write_timeout(launch, Duration::from_secs(10))
+    }
+    pub fn spawn_with_write_timeout(launch: Launch, write_timeout: Duration) -> io::Result<Self> {
         if launch.context()["protocol"] != "1.0" {
             return Err(invalid("unsupported protocol"));
         }
@@ -135,7 +152,10 @@ impl Peer {
                         }
                         last = id;
                     }
-                    Ok(v)
+                    Ok(Incoming {
+                        received_at: Instant::now(),
+                        value: v,
+                    })
                 });
                 let done = msg.is_err();
                 if tx.send(msg).await.is_err() || done {
@@ -164,10 +184,16 @@ impl Peer {
                         }
                     }
                 };
-                if let Err(e) = output.write_all(&bytes).await {
-                    let _ = failed.send(Err(e)).await;
-                    break;
-                }
+                let error = match timeout(write_timeout, output.write_all(&bytes)).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(e)) => e,
+                    Err(_) => io::Error::new(io::ErrorKind::TimedOut, "RPC frame write timed out"),
+                };
+                // 可能已写出半帧，不能再写下一帧。先关闭管道，再等待上层消费错误。
+                drop(rx);
+                drop(output);
+                let _ = failed.send(Err(error)).await;
+                return;
             }
         });
         outgoing
@@ -191,6 +217,14 @@ impl Peer {
             .map_err(|_| io::ErrorKind::WouldBlock.into())
     }
     pub fn request(&mut self, method: &str, params: Value) -> io::Result<u64> {
+        self.request_before(method, params, None)
+    }
+    pub(crate) fn request_before(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> io::Result<u64> {
         if self.outgoing.capacity() <= 8 && method == "tenon.invoke" {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -204,7 +238,7 @@ impl Peer {
             let end = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
             encode(&message)?;
             self.outgoing
-                .try_send(Frame::Invoke(message, end))
+                .try_send(Frame::Invoke(message, deadline.map_or(end, |d| d.min(end))))
                 .map_err(|_| io::ErrorKind::WouldBlock)?;
         } else {
             self.send(&message)?;

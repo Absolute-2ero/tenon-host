@@ -239,6 +239,9 @@ pub async fn execute(root: Root, args: &[&str]) -> io::Result<()> {
                 if waiting.contains_key(&m.id) {
                     return Err(invalid("resolve pending dependencies before upgrading"));
                 }
+                if !old.contains_key(&m.id) {
+                    root.initialize_data(m)?;
+                }
                 let launch = root.prepare(m, &locations[&m.id])?;
                 crate::rpc::encode(
                     &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tenon.initialize","params":launch.context()}),

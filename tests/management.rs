@@ -15,6 +15,8 @@ send(id=1,result={})
 if os.path.exists(path("hold")):
  open(path("started"),"w").close()
  sys.stdin.read()
+ time.sleep(.12)
+ open(path("released"),"w").close()
  sys.exit()
 send(id=1,method="tenon.ready",params={})
 assert "result" in json.loads(input())
@@ -23,8 +25,10 @@ if not os.path.exists(path("started")):
  assert json.loads(input())["error"]["code"]==-32601
 open(path("alive"),"w").close()
 for line in sys.stdin:
- if json.loads(line).get("method")=="tenon.shutdown":
+ msg=json.loads(line)
+ if msg.get("method")=="tenon.shutdown":
   open(path("stopped"),"w").close()
+  send(id=msg["id"], result={})
   break
 "#;
 const ID: &str = "demo.minimal.worker";
@@ -86,6 +90,8 @@ fn interrupted_switch_resumes_and_preserves_data() {
     update.wait().unwrap();
     let state = ok(p, &["status"]);
     assert!(state.contains("verifying demo.minimal from 1.0.0") && state.contains("enabled=true"));
+    // 崩溃释放根锁不等于原进程已放弃业务写权限。模拟外部监管确认写者退出。
+    wait(&data.join("released"));
     fs::remove_file(data.join("hold")).unwrap();
     ok(p, &["recover"]);
     let state = ok(p, &["status"]);
@@ -139,4 +145,64 @@ fn isolated_console_and_package_validation() {
     writeln!(input, "stop").unwrap();
     assert!(host.wait().unwrap().success());
     assert!(ok(p, &["status"]).contains("enabled=false"));
+    // 安装程序目录是只读的，先经管理路径卸载，再让临时根目录自行回收。
+    ok(p, &["uninstall", "demo.minimal"]);
+}
+
+#[test]
+fn missing_data_is_not_an_installation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let src = tempfile::tempdir().unwrap();
+    package(src.path(), "1.0.0");
+    ok(
+        &root,
+        &["install", src.path().to_str().unwrap(), "--approve"],
+    );
+    let data = root.join("data").join(ID);
+    fs::write(data.join("sentinel"), "kept").unwrap();
+    for path in [&data, &root.join("data")] {
+        let held = tmp.path().join("offline");
+        fs::rename(path, &held).unwrap();
+        let result = cli(&root).args(["enable", ID]).output().unwrap();
+        assert!(!result.status.success());
+        assert!(!path.exists());
+        fs::rename(&held, path).unwrap();
+    }
+    ok(&root, &["enable", ID]);
+    assert_eq!(fs::read_to_string(data.join("sentinel")).unwrap(), "kept");
+    ok(&root, &["uninstall", "demo.minimal"]);
+}
+
+#[test]
+fn failed_console_save_never_enables_a_module() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path();
+    let src = tempfile::tempdir().unwrap();
+    package(src.path(), "1.0.0");
+    ok(p, &["install", src.path().to_str().unwrap(), "--approve"]);
+    let mut host = cli(p)
+        .arg("run")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = host.stdin.take().unwrap();
+    let mut output = std::io::BufReader::new(host.stdout.take().unwrap());
+    writeln!(input, "status").unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut output, &mut line).unwrap();
+    assert!(line.contains("Stopped"));
+    let state = p.join("state");
+    let held = p.join("saved-state");
+    fs::rename(&state, &held).unwrap();
+    writeln!(input, "enable {ID}\nstop").unwrap();
+    let failure = host.wait_with_output().unwrap();
+    assert!(!failure.status.success());
+    assert!(!failure.stderr.is_empty());
+    fs::rename(held, state).unwrap();
+    assert!(!p.join("data").join(ID).join("alive").exists());
+    assert!(ok(p, &["status"]).contains("enabled=false"));
+    ok(p, &["uninstall", "demo.minimal"]);
 }

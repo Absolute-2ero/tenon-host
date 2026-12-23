@@ -1,6 +1,6 @@
 //! 所有映射仅在 Host 的串行事件内修改，键为下游实例和下游请求号。
 use super::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub(super) type Calls = BTreeMap<(String, u64), Call>;
 pub(super) struct Call {
@@ -61,8 +61,13 @@ impl Host {
         }
     }
 
-    fn admit(&mut self, id: &ModuleId, req: u64, p: &Value) -> Result<(), (i32, &'static str)> {
-        let now = Instant::now();
+    fn admit(
+        &mut self,
+        id: &ModuleId,
+        req: u64,
+        p: &Value,
+        received_at: Instant,
+    ) -> Result<(), (i32, &'static str)> {
         let live = self.slots[id].live.as_ref().unwrap();
         if live.drain.is_some() {
             return Err((-32008, "invalid_state"));
@@ -93,7 +98,7 @@ impl Host {
             None => 30000,
             Some(v) => v.as_u64().ok_or(bad)?.min(30000),
         };
-        let mut deadline = now + Duration::from_millis(ms);
+        let mut deadline = received_at + Duration::from_millis(ms);
         let mut depth = 1;
         if let Some(parent) = p.get("parent_id") {
             let c = self
@@ -135,7 +140,7 @@ impl Host {
         let downstream = target
             .process
             .peer
-            .request("tenon.invoke", invoke)
+            .request_before("tenon.invoke", invoke, Some(deadline))
             .map_err(|_| overloaded)?;
         self.calls.insert(
             (b.instance, downstream),
@@ -151,13 +156,18 @@ impl Host {
         Ok(())
     }
 
-    pub(super) fn route(&mut self, id: &ModuleId, v: &Value) -> io::Result<bool> {
+    pub(super) fn route(
+        &mut self,
+        id: &ModuleId,
+        v: &Value,
+        received_at: Instant,
+    ) -> io::Result<bool> {
         let owner = self.instance(id).unwrap().to_string();
         let req = v["id"].as_u64();
         match v["method"].as_str() {
             Some("tenon.call") => {
                 if let Some(req) = req
-                    && let Err((code, msg)) = self.admit(id, req, &v["params"])
+                    && let Err((code, msg)) = self.admit(id, req, &v["params"], received_at)
                 {
                     self.slots[id]
                         .live

@@ -41,14 +41,16 @@ pub fn entry(name: &str, offer: &str, need: &str) -> Entry {
 pub fn host(p: &Path, entries: Vec<(Entry, &str)>) -> Host {
     let mut catalog = Catalog::new();
     let mut paths = std::collections::BTreeMap::new();
+    let root = Root::open(p).unwrap();
     for (e, script) in entries {
+        root.initialize_data(&e.module).unwrap();
         let dir = p.join(e.module.id.as_str());
         std::fs::create_dir(&dir).unwrap();
         super::worker(&dir, script);
         paths.insert(e.module.id.clone(), dir);
         catalog.insert(e.module.id.clone(), e);
     }
-    let mut h = Host::new(Root::open(p).unwrap(), catalog, paths).unwrap();
+    let mut h = Host::new(root, catalog, paths).unwrap();
     h.grace = Duration::from_millis(300);
     h
 }
