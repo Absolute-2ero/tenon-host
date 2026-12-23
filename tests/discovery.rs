@@ -103,3 +103,65 @@ async fn cascade_keeps_consumer_enabled_and_stops_it_first() {
     assert!(h.catalog()[&c].enabled);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn cascade_orders_same_wave_consumers_in_both_id_orders() {
+    for (leaf, middle) in [("a", "z"), ("z", "a")] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut a = entry(leaf, "", "x");
+        let y = entry(leaf, "", "y");
+        a.module.requires.extend(y.module.requires);
+        a.grants.consume.extend(y.grants.consume);
+        let script = format!(
+            "{READY}\nwith open('../order','a') as f: f.write(init['params']['module']['id'][-1])"
+        );
+        let slow = format!(
+            "{READY}\ntime.sleep(.03)\nwith open('../order','a') as f: f.write(init['params']['module']['id'][-1])"
+        );
+        let mut h = host(
+            temp.path(),
+            vec![
+                (a, &slow),
+                (entry(middle, "y", "x"), &script),
+                (entry("p", "x", ""), &script),
+            ],
+        );
+        until(&mut h, |h| h.state(&id(leaf)) == State::Ready).await;
+        h.set_enabled(&id("p"), false, true).unwrap();
+        until(&mut h, |h| h.state(&id("p")) == State::Stopped).await;
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("order")).unwrap(),
+            format!("{leaf}{middle}p")
+        );
+        h.shutdown().await;
+    }
+}
+
+#[test]
+fn unauthorized_optional_query_is_not_an_authorized_empty_set() {
+    let mut c = entry("consumer", "", "x");
+    c.module.requires[0].optional = true;
+    let grants = std::mem::take(&mut c.grants);
+    let mut v = View::new("consumer");
+    let all = Catalog::from([(id("p"), entry("p", "x", ""))]);
+    v.refresh(&c, &all, &Ready::new()).unwrap();
+    assert!(v.query("demo.x").is_none());
+    assert_eq!(v.initial(&c).unwrap()[0]["bindings"], serde_json::json!([]));
+    c.grants = grants;
+    v.refresh(&c, &all, &Ready::new()).unwrap();
+    assert_eq!(
+        v.query("demo.x").unwrap()["bindings"],
+        serde_json::json!([])
+    );
+    let ready = Ready::from([(id("p"), "instance".into())]);
+    v.refresh(&c, &all, &ready).unwrap();
+    let old = v.query("demo.x").unwrap()["bindings"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    c.grants = Grants::default();
+    let changes = v.refresh(&c, &all, &ready).unwrap();
+    assert_eq!(changes[0]["params"]["bindings"], serde_json::json!([]));
+    assert!(v.query("demo.x").is_none());
+    assert!(v.binding("consumer", &old).is_none());
+}

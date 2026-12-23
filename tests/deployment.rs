@@ -17,6 +17,8 @@ fn exclusive_and_scoped() {
         assert!(Root::open(p.join(".")).is_err());
         fs::write(p.join("config/other.toml"), "private = true").unwrap();
         fs::write(&file, "answer = 42").unwrap();
+        assert!(root.prepare(m, p).is_err());
+        root.initialize_data(m).unwrap();
         let launch = root.prepare(m, p).unwrap();
         fs::write(&file, "answer = 7").unwrap();
         assert_eq!(launch.context()["config"], serde_json::json!({"answer":42}));

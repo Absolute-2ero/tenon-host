@@ -86,8 +86,15 @@ impl Root {
         if settings != json!({}) {
             return Err(invalid("unknown host setting"));
         }
+        // 管理状态存在后，不把数据盘失联误当成首次部署。
+        let data = path.join("data");
+        if path.join("state/deployment.json").try_exists()? {
+            owned(&data, true)?;
+        } else {
+            directory(&data)?;
+        }
         for name in [
-            "packages", "config", "data", "cache", "run", "secrets", "state", "logs",
+            "packages", "config", "cache", "run", "secrets", "state", "logs",
         ] {
             directory(&path.join(name))?;
         }
@@ -104,6 +111,21 @@ impl Root {
         &self.settings
     }
 
+    /// 仅由安装方为新增模块调用；重装时复用保留的数据，绝不清空。
+    pub fn initialize_data(&self, module: &ModuleManifest) -> io::Result<()> {
+        let parent = self.path.join("data");
+        owned(&parent, true)?;
+        directory(&parent.join(module.id.as_str()))?;
+        File::open(parent)?.sync_all()
+    }
+
+    pub(crate) fn check_data(&self, module: &ModuleManifest) -> io::Result<()> {
+        let parent = self.path.join("data");
+        owned(&parent, true)?;
+        owned(&parent.join(module.id.as_str()), true)
+            .map_err(|e| io::Error::new(e.kind(), "module data directory missing or untrusted"))
+    }
+
     pub fn prepare(&self, module: &ModuleManifest, package: &Path) -> io::Result<Launch> {
         let id = module.id.as_str();
         let config = config(&self.path.join("config").join(format!("{id}.toml")))?;
@@ -115,9 +137,8 @@ impl Root {
         }
         let data = self.path.join("data").join(id);
         let cache = self.path.join("cache").join(id);
-        for dir in [&data, &cache] {
-            directory(dir)?;
-        }
+        self.check_data(module)?;
+        directory(&cache)?;
         let mut nonce = [0; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let instance = format!("r{:032x}", u128::from_ne_bytes(nonce));

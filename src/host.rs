@@ -3,10 +3,10 @@ use crate::{
     deployment::{Root, invalid},
     discovery::{Catalog, Grants, Ready, View},
     identity::ModuleId,
-    lifecycle::{Instance, Retry, State, reject, success},
+    lifecycle::{Instance, Retry, Shutdown, State, reject, success},
 };
 mod routing;
-use serde_json::Value;
+use crate::rpc::Incoming;
 use std::{collections::BTreeMap, io, path::PathBuf, time::Duration};
 use tokio::{task::JoinHandle, time::Instant};
 
@@ -19,10 +19,25 @@ struct Live {
 #[derive(Default)]
 struct Slot {
     live: Option<Live>,
-    retiring: Option<JoinHandle<io::Result<()>>>,
+    retiring: Option<JoinHandle<io::Result<Shutdown>>>,
+    last_shutdown: Option<Shutdown>,
     retry: Retry,
     after: Option<Instant>,
     fault: Option<String>,
+}
+
+impl Slot {
+    async fn finish_retiring(&mut self) {
+        if let Some(task) = self.retiring.take() {
+            match task.await {
+                Ok(Ok(outcome)) => self.last_shutdown = Some(outcome),
+                _ => {
+                    self.fault = Some("reap failed".into());
+                    self.after = None;
+                }
+            }
+        }
+    }
 }
 
 pub struct Host {
@@ -78,6 +93,9 @@ impl Host {
             State::Waiting
         }
     }
+    pub fn last_shutdown(&self, id: &ModuleId) -> Option<Shutdown> {
+        self.slots[id].last_shutdown
+    }
     pub fn fault(&self, id: &ModuleId) -> Option<&str> {
         self.slots[id].fault.as_deref()
     }
@@ -92,9 +110,12 @@ impl Host {
         self.reconcile();
         Ok(())
     }
-    pub fn set_enabled(&mut self, id: &ModuleId, on: bool, cascade: bool) -> io::Result<()> {
+    pub(crate) fn check_enabled(&self, id: &ModuleId, on: bool, cascade: bool) -> io::Result<()> {
         if !self.catalog.contains_key(id) {
             return Err(invalid("unknown module"));
+        }
+        if on {
+            self.root.check_data(&self.catalog[id].module)?;
         }
         if !on && !cascade {
             let mut future = self.ready.clone();
@@ -105,6 +126,10 @@ impl Host {
                 return Err(invalid("required by running module"));
             }
         }
+        Ok(())
+    }
+    pub fn set_enabled(&mut self, id: &ModuleId, on: bool, cascade: bool) -> io::Result<()> {
+        self.check_enabled(id, on, cascade)?;
         self.catalog.get_mut(id).unwrap().enabled = on;
         let s = self.slots.get_mut(id).unwrap();
         s.fault = None;
@@ -130,23 +155,40 @@ impl Host {
     }
     fn drain(&mut self, id: &ModuleId, reason: &'static str) {
         self.ready.remove(id);
-        // 只沿本轮已经摘除的必要提供者建立等待边，按传播顺序避免形成环。
-        if reason == "dependency_lost"
-            && let Some(l) = &self.slots[id].live
-        {
-            for p in l.view.required_providers(&self.catalog[id]) {
-                if let Some(upstream) = self.slots.get_mut(&p).and_then(|s| s.live.as_mut())
-                    && upstream.drain.is_some()
-                {
-                    upstream.wait_for.insert(id.clone());
-                }
-            }
-        }
         if let Some(live) = self.slots.get_mut(id).unwrap().live.as_mut() {
             live.process.stop();
             live.drain
                 .get_or_insert((Instant::now() + self.grace, reason));
         }
+    }
+    // 先确定整个停止集合，再按失效前的必要绑定连边。环由共同的排空期限兜底。
+    fn order_drains(&mut self) {
+        let edges: Vec<_> = self
+            .slots
+            .iter()
+            .filter_map(|(id, slot)| {
+                let live = slot.live.as_ref()?;
+                live.drain?;
+                Some((id.clone(), live.view.required_providers(&self.catalog[id])))
+            })
+            .collect();
+        for (consumer, providers) in edges {
+            for provider in providers {
+                if provider != consumer
+                    && let Some(upstream) =
+                        self.slots.get_mut(&provider).and_then(|s| s.live.as_mut())
+                    && upstream.drain.is_some()
+                {
+                    upstream.wait_for.insert(consumer.clone());
+                }
+            }
+        }
+    }
+    fn waiting_for_consumers(&self, id: &ModuleId) -> bool {
+        self.slots[id]
+            .live
+            .as_ref()
+            .is_some_and(|l| l.wait_for.iter().any(|k| self.state(k) == State::Stopping))
     }
     fn fail(&mut self, id: &ModuleId, e: io::Error) {
         self.retire(id, "failed");
@@ -191,6 +233,7 @@ impl Host {
             for id in lost {
                 self.drain(&id, "dependency_lost")
             }
+            self.order_drains();
             for (id, e) in failed {
                 self.fail(&id, e)
             }
@@ -198,10 +241,7 @@ impl Host {
     }
     fn start(&self, id: &ModuleId) -> io::Result<Live> {
         let e = &self.catalog[id];
-        let mut l = self
-            .root
-            .prepare(&e.module, &self.paths[id])
-            .map_err(|_| invalid("invalid deployment resources"))?;
+        let mut l = self.root.prepare(&e.module, &self.paths[id])?;
         let mut view = View::new(l.params["instance"].as_str().unwrap());
         view.refresh(e, &self.catalog, &self.ready)?;
         l.params["dependencies"] = view.initial(e)?;
@@ -212,8 +252,8 @@ impl Host {
             wait_for: Default::default(),
         })
     }
-    fn message(&mut self, id: &ModuleId, v: Value) -> io::Result<()> {
-        if self.route(id, &v)? {
+    fn message(&mut self, id: &ModuleId, v: Incoming) -> io::Result<()> {
+        if self.route(id, &v, v.received_at)? {
             return Ok(());
         }
         let Some(req) = v["id"].as_u64() else {
@@ -236,20 +276,13 @@ impl Host {
         self.expire();
         let keys: Vec<_> = self.slots.keys().cloned().collect();
         for id in &keys {
-            let waiting = self.slots[id]
-                .live
-                .as_ref()
-                .is_some_and(|l| l.wait_for.iter().any(|k| self.state(k) == State::Stopping));
+            let waiting = self.waiting_for_consumers(id);
             let slot = self.slots.get_mut(id).unwrap();
             if let Some(task) = &mut slot.retiring {
                 if !task.is_finished() {
                     continue;
                 }
-                if !matches!(task.await, Ok(Ok(()))) {
-                    slot.fault = Some("reap failed".into());
-                    slot.after = None;
-                }
-                slot.retiring = None;
+                slot.finish_retiring().await;
             }
             if !self.catalog[id].enabled && slot.live.is_none() {
                 continue;
@@ -284,7 +317,7 @@ impl Host {
                 continue;
             }
             let before = live.process.state();
-            let result = live.process.poll(true);
+            let result = live.process.poll_timed(true);
             let activated = before != live.process.state();
             if activated {
                 self.ready
@@ -310,20 +343,28 @@ impl Host {
         for id in &ids {
             self.drain(id, "host_shutdown");
         }
+        self.order_drains();
         while self.slots.values().any(|s| s.live.is_some()) {
             self.expire();
+            for s in self.slots.values_mut() {
+                if s.retiring.as_ref().is_some_and(JoinHandle::is_finished) {
+                    s.finish_retiring().await;
+                }
+            }
             for id in &ids {
+                let waiting = self.waiting_for_consumers(id);
                 if let Some(live) = self.slots.get_mut(id).unwrap().live.as_mut() {
                     if live.drain.unwrap().0 <= Instant::now()
-                        || !self
-                            .calls
-                            .values()
-                            .any(|c| &c.source == id || &c.target == id)
+                        || (!waiting
+                            && !self
+                                .calls
+                                .values()
+                                .any(|c| &c.source == id || &c.target == id))
                     {
                         self.retire(id, "host_shutdown");
                         continue;
                     }
-                    if let Ok(Some(v)) = live.process.poll(false) {
+                    if let Ok(Some(v)) = live.process.poll_timed(false) {
                         let _ = self.message(id, v);
                     }
                 }
@@ -331,9 +372,101 @@ impl Host {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         for s in self.slots.values_mut() {
-            if let Some(t) = s.retiring.take() {
-                let _ = t.await;
-            }
+            s.finish_retiring().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::Entry;
+    use crate::manifest::{PackageManifest, ServiceRequirement};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn oversized_subscription_retires_only_the_affected_peer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let worker = p.join("worker");
+        std::fs::write(
+            &worker,
+            r#"#!/usr/bin/python3
+import sys,json
+input()
+print('{"jsonrpc":"2.0","id":1,"result":{}}',flush=True)
+print('{"jsonrpc":"2.0","method":"tenon.ready","params":{},"id":1}',flush=True)
+for line in sys.stdin:
+ v=json.loads(line)
+ if v.get('method')=='tenon.shutdown':
+  print(json.dumps(dict(jsonrpc='2.0',id=v['id'],result={})),flush=True)
+  break
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = Root::open(p).unwrap();
+        let pkg: PackageManifest = include_str!("../tests/fixtures/minimal/package.toml")
+            .parse()
+            .unwrap();
+        let mut consumer = Entry {
+            module: pkg.modules()[0].clone(),
+            enabled: true,
+            grants: Grants::default(),
+        };
+        let mut other = consumer.clone();
+        other.module.id = "demo.minimal.other".parse().unwrap();
+        let service: crate::identity::ServiceId = "demo.x".parse().unwrap();
+        consumer.module.requires.push(ServiceRequirement {
+            service: service.clone(),
+            optional: true,
+            version: "1.0".parse().unwrap(),
+        });
+        consumer.grants.consume.insert(service.clone());
+        let c = consumer.module.id.clone();
+        let o = other.module.id.clone();
+        root.initialize_data(&consumer.module).unwrap();
+        root.initialize_data(&other.module).unwrap();
+        let mut h = Host::new(
+            root,
+            Catalog::from([(c.clone(), consumer), (o.clone(), other.clone())]),
+            BTreeMap::from([(c.clone(), p.to_owned()), (o.clone(), p.to_owned())]),
+        )
+        .unwrap();
+        async fn ready(h: &mut Host) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while h.slots.keys().any(|id| h.state(id) != State::Ready) {
+                    h.tick().await;
+                    tokio::time::sleep(Duration::from_millis(3)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        ready(&mut h).await;
+        let original = h.instance(&c).unwrap().to_owned();
+        let healthy = h.instance(&o).unwrap().to_owned();
+        // 只合成目录中的提供者；两个消费者均使用真实子进程，不启动一万个进程。
+        other.module.provides.insert(
+            service.clone(),
+            crate::version::OfferedVersions::new(["1.0".parse().unwrap()]).unwrap(),
+        );
+        other.grants.provide.insert(service);
+        for i in 0..12000 {
+            let id: ModuleId = format!("demo.minimal.provider{i}").parse().unwrap();
+            other.module.id = id.clone();
+            h.catalog.insert(id.clone(), other.clone());
+            h.ready.insert(id, format!("r{i}"));
+        }
+        h.reconcile();
+        assert!(h.instance(&c).is_none());
+        assert!(h.fault(&c).unwrap().contains("1 MiB"));
+        h.catalog.retain(|id, _| id == &c || id == &o);
+        h.ready.retain(|id, _| id == &o);
+        h.set_enabled(&c, true, false).unwrap();
+        ready(&mut h).await;
+        assert_ne!(h.instance(&c), Some(original.as_str()));
+        assert_eq!(h.instance(&o), Some(healthy.as_str()));
+        h.shutdown().await;
     }
 }
