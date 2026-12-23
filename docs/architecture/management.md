@@ -82,6 +82,54 @@ tenon --root ./runtime run
 - run 持有独占锁。启动它的管理者独占标准输入，可逐行输入 status、enable、disable、grant、revoke 和 stop。模块使用新建管道，执行前关闭额外 FD。不要将模块输出或不可信流接入管理标准输入。没有监听端口或共享管理套接字。标准输入关闭后可用 SIGINT 或 SIGTERM 退出。该边界依赖受信任的本机进程和受保护的操作系统会话。
 - 默认拒绝破坏必要依赖的停用。disable MODULE --cascade 允许连带停止，保留依赖者的启用意图。安装、升级、卸载需要先停止宿主，已运行的宿主会持锁拒绝第二个管理进程。
 
+### 部署补充依赖
+
+**D40–D44 开发候选，见 [#10](https://github.com/Echo-As-Record/tenon-host/issues/10)。** 通用网关可能在发布后才知道需要调用的新服务。由作者声明是否接受补充，管理员给出确切服务及版本，运行中的模块只看到有效依赖快照。宿主不理解任何业务路由或用户账号。
+
+例如以下软件包只声明可以补充，并未指定今后的服务名称：
+
+```toml
+manifest_version = 1
+
+[package]
+namespace = "demo"
+id = "gateway"
+version = "1.0.0"
+
+[[modules]]
+id = "main"
+version = "1.0.0"
+protocol = "1.0"
+command = ["./worker"]
+allow_additional_requires = true
+```
+
+部署者另备一个受信 TOML 文件，例如 `gateway-requires.toml`。以下是文件的全部内容，不属于包内 `package.toml` 或模块业务配置：
+
+```toml
+[[additional_requires]]
+service = "demo.notes"
+version = "1.1"
+```
+
+假设消费者 `demo.gateway.main` 和提供者 `demo.notes.main` 已安装。宿主停止、没有待验证升级时，依次执行：
+
+```sh
+tenon --root ./runtime set-requires demo.gateway.main ./gateway-requires.toml
+tenon --root ./runtime status
+tenon --root ./runtime grant demo.gateway.main consume demo.notes
+tenon --root ./runtime grant demo.notes.main provide demo.notes
+tenon --root ./runtime enable demo.gateway.main
+tenon --root ./runtime enable demo.notes.main
+tenon --root ./runtime run
+```
+
+- `set-requires MODULE FILE` 对一个模块**整份替换**补充列表。输入是当前用户拥有、组及其他用户不可写的单链接普通文件，最多 1 MiB。顶层只接受 `additional_requires`，每项严格限 `service`、`version` 两个字符串。无需且不能填写 `optional`、`provider`、授权或通配符。空文件拒绝；清空须明确写 `additional_requires = []`。
+- 依赖始终 Optional；与固有项同名、列表中重复、版本非法或没有选择接受补充时拒绝。清空不要求许可。补充项合入的初始化帧即使只含空快照也不能超限；真实绑定仍会在启动和更新时按完整帧复查。校验失败保留原部署状态，持久化故障按[恢复边界](#运行目录与失败恢复的操作边界)处理。
+- `inspect` 展示包的原始声明及是否允许补充。离线 `status` 按依赖标出 `source=manifest` 或 `source=deployment`、版本、可选性及消费许可。`granted=true` 不保证提供者已就绪。宿主保存的是已核验的列表，而非输入路径；修改或删除输入文件都不会改变已保存的状态。运行控制台不支持 `set-requires`，变更声明须停宿主，在线紧急收权使用 `revoke MODULE consume SERVICE`。
+- 导入不授予权限。移除或变更某服务的版本（包括只改次版本）会取消该项原消费许可；重新添加也必须重新批准。其他服务、其他消费者不受影响。完全相同的需求在普通升级时可保留原授予。新版取消接受补充或与已有补充项重名时拒绝切换，先在旧版移除冲突项，再升级和重新授权。卸载重装不继承旧补充或许可。
+- 当前沿用清单及管理格式 1、协议 1.0。无新增字段的旧包和旧状态可读取；旧宿主严格拒绝含新字段的清单或状态，不得直接降级。部署前备份包、状态和持久目录；需要旧版本时在隔离环境核实整套兼容备份，不能手改授权文件。Rust 直接构造 `ModuleManifest` 的使用方须显式填写新布尔字段，原有模块协议不增加 RPC 方法。
+
 ### 升级与恢复命令
 
 ```bash
