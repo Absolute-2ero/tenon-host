@@ -1,5 +1,6 @@
 //! 仅供系统 CLI 使用。管理记录不进入模块协议。
 mod console;
+mod requirements;
 mod storage;
 use crate::{
     deployment::{Root, invalid},
@@ -22,6 +23,8 @@ struct Policy {
     enabled: bool,
     provide: BTreeSet<String>,
     consume: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_requires: Vec<requirements::Additional>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -88,13 +91,14 @@ impl StateFile {
                     .modules
                     .get(m.id.as_str())
                     .ok_or(invalid("missing policy"))?;
+                let module = p.effective(m)?;
                 paths.insert(m.id.clone(), dir.clone());
                 catalog.insert(
                     m.id.clone(),
                     Entry {
-                        module: m.clone(),
+                        grants: p.grants(&module)?,
+                        module,
                         enabled: p.enabled,
-                        grants: p.grants(m)?,
                     },
                 );
             }
@@ -135,7 +139,10 @@ impl StateFile {
 fn describe(pkg: &PackageManifest) {
     println!("{} {}", pkg.id(), pkg.version);
     for m in pkg.modules() {
-        println!("{} provide={:?} consume={:?}", m.id, m.provides, m.requires);
+        println!(
+            "{} provide={:?} consume={:?} allow_additional_requires={}",
+            m.id, m.provides, m.requires, m.allow_additional_requires
+        );
     }
 }
 fn protect(old: &Catalog, new: &Catalog) -> io::Result<()> {
@@ -166,6 +173,9 @@ pub async fn execute(root: Root, args: &[&str]) -> io::Result<()> {
         }
     }
     match args {
+        ["set-requires", name, source] => {
+            state.set_requires(&root, name, Path::new(source))?;
+        }
         ["inspect", source] => {
             let dir = Path::new(source).canonicalize()?;
             describe(&storage::manifest(&dir)?);
@@ -193,12 +203,9 @@ pub async fn execute(root: Root, args: &[&str]) -> io::Result<()> {
                             .iter()
                             .any(|(k, v)| k.as_str() == s && m.provides.get(k) == Some(v))
                     });
-                    policy.consume.retain(|s| {
-                        original
-                            .requires
-                            .iter()
-                            .any(|r| r.service.as_str() == s && m.requires.contains(r))
-                    });
+                    // 补充项若与新版声明冲突或模块取消许可，要求先显式清理，拒绝隐式转成包内授权。
+                    let effective = policy.effective(m)?;
+                    policy.retain_consume(original, &effective);
                 }
                 modules.insert(m.id.to_string(), policy);
             }
@@ -242,10 +249,7 @@ pub async fn execute(root: Root, args: &[&str]) -> io::Result<()> {
                 if !old.contains_key(&m.id) {
                     root.initialize_data(m)?;
                 }
-                let launch = root.prepare(m, &locations[&m.id])?;
-                crate::rpc::encode(
-                    &serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tenon.initialize","params":launch.context()}),
-                )?;
+                requirements::preflight(&root, &new[&m.id].module, &locations[&m.id])?;
             }
             // rename 已成功而 fsync 失败时也不能移除可能已经生效的程序。
             guard.keep();
@@ -273,11 +277,15 @@ pub async fn execute(root: Root, args: &[&str]) -> io::Result<()> {
             for (id, p) in &state.active {
                 println!("{id} {}", p.version);
             }
-            if let Some(u) = state.pending {
+            if let Some(u) = &state.pending {
                 println!("verifying {} from {}", u.package, u.previous.version);
             }
             for (id, e) in &old {
-                println!("{id} enabled={} {:?}", e.enabled, e.grants);
+                println!(
+                    "{id} enabled={} {:?} allow_additional_requires={}",
+                    e.enabled, e.grants, e.module.allow_additional_requires
+                );
+                state.show_requirements(id, &e.module);
             }
             for (id, needs) in blocked(&old) {
                 println!("{id} waiting {needs:?}");
@@ -290,7 +298,7 @@ pub async fn execute(root: Root, args: &[&str]) -> io::Result<()> {
                 protect(&old, &new)?;
             }
             if args[0] == "enable" {
-                root.prepare(&new[&id].module, &locations[&id])?;
+                requirements::preflight(&root, &new[&id].module, &locations[&id])?;
             }
             storage::save(base, &state)?;
         }
