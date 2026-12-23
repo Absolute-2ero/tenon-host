@@ -4,7 +4,7 @@ use common::worker;
 mod cluster;
 use cluster::*;
 use std::{fs, process::Command};
-use tenon_host::lifecycle::State;
+use tenon_host::lifecycle::{Shutdown, State};
 
 #[tokio::test]
 async fn empty_host_ticks_then_stops() {
@@ -23,7 +23,9 @@ send(id=1,method='tenon.ready',params={})
 pending=[]
 for line in sys.stdin:
     v=json.loads(line)
-    if v.get('method')=='tenon.shutdown': break
+    if v.get('method')=='tenon.shutdown':
+        send(id=v['id'],result={})
+        break
     if v.get('method')!='tenon.invoke': continue
     pending.append(v)
     if len(pending)==8:
@@ -55,7 +57,10 @@ elif role=='good':
 else:
     send(id=2,method='tenon.call',params=dict(binding=binding,method='hang',arguments={},timeout_ms=10000))
 for line in sys.stdin:
-    if json.loads(line).get('method')=='tenon.shutdown': break
+    v=json.loads(line)
+    if v.get('method')=='tenon.shutdown':
+        send(id=v['id'],result={})
+        break
 "#;
 #[tokio::test]
 async fn replace_provider_without_restarting_host_or_editing_client() {
@@ -76,6 +81,9 @@ async fn replace_provider_without_restarting_host_or_editing_client() {
         h.state(&id("server")) == State::Stopped && h.state(&id("client")) == State::Waiting
     })
     .await;
+    for name in ["server", "client"] {
+        assert_eq!(h.last_shutdown(&id(name)), Some(Shutdown::Graceful));
+    }
     fs::remove_file(&marker).unwrap();
     // 仅替换已停止的测试夹具，不改动实际安装目录。
     let node = Command::new("node")
